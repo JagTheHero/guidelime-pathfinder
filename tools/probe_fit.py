@@ -18,7 +18,7 @@ def load_terrain(geo_dir, col, row):
     p = 12
     V = np.frombuffer(d, "<f4", nv * 3, p).reshape(-1, 3); p += nv * 12
     T = np.frombuffer(d, "<i4", nt * 3, p).reshape(-1, 3); p += nt * 12
-    A = np.frombuffer(d, "u1", nt, p); p += nt
+    p += nt  # (the triangles' area ids are not needed here)
     K = np.frombuffer(d, "<i8", nt, p)
     return V, T, K
 

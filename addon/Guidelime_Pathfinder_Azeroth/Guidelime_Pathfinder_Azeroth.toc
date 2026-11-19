@@ -1,10 +1,13 @@
 ## Interface: 16001
-## Title: Guidelime |cff9fff3fPathfinder|r: Eastern Kingdoms
-## Notes: Path data for Guidelime Pathfinder, loaded when it is needed (in the Eastern Kingdoms or on the way there).
+## Title: Guidelime |cff9fff3fPathfinder|r: The Eastern Kingdoms
+## Notes: Path data for Guidelime Pathfinder, loaded when it is needed (on the Eastern Kingdoms or on the way there).
 ## Author: Jag
-## Version: 0.7.3
+## Version: 0.8.0
 ## Dependencies: Guidelime_Pathfinder
 ## LoadOnDemand: 1
 ## X-License: GPL-3.0-or-later
 
-Azeroth.lua
+Azeroth_1.lua
+Azeroth_2.lua
+Azeroth_3.lua
+Azeroth_4.lua

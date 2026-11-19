@@ -1,9 +1,11 @@
 // navbuild: Recast/Detour navmesh tiles from .geo files, then a sparse walkable-path graph.
 //
 //   navbuild tiles <geo_dir> <nav_dir> <threads>        one .nav per ADT tile (4x4 Detour tiles)
-//   navbuild graph <nav_dir> <out.graph> <threads> [pois.txt]  graph over the whole map, with nodes at the
-//                                                      points of interest (NAV_DEBUG=1 for island and edge stats)
-//   navbuild line <nav_dir> X1 Y1 Z1 X2 Y2 Z2            the edge checks between two world points
+//   navbuild graph <nav_dir> <out.graph> <threads> [pois.txt [geo_dir]]  graph over the whole map, with nodes at
+//                                                      the points of interest, and with geo_dir no edge over ground
+//                                                      too steep to walk (NAV_DEBUG=1 for island and edge stats)
+//   navbuild line <nav_dir> X1 Y1 Z1 X2 Y2 Z2            the edge checks between two world points (LINE_GEO=<geo_dir>:
+//                                                      and whether the ground between is too steep to walk)
 //   navbuild heights <nav_dir> <out.hgt> <threads>      ground heights every 8 yards, all walkable layers (ground dots)
 //   navbuild probe <nav_dir> <worldX> <worldY> x       straight-walk checks between polygons around one point
 //
@@ -41,7 +43,9 @@ static const float SUBTILE = TILE / SUB;     // 133.33 yards
 static const int SUBCELLS = 266;             // Recast cells per Detour tile side
 static const float CS = SUBTILE / SUBCELLS;  // ~0.501 yards
 static const float CH = 0.25f;
-static const float AGENT_HEIGHT = 2.0f, AGENT_CLIMB = 1.25f, AGENT_RADIUS = 0.5f, MAX_SLOPE = 52.0f;
+// MAX_SLOPE: the steepest ground the game lets a player walk up, 50 degrees (the client's own limit; measured in
+// Duskwood: a hillside of 50.7 degrees cannot be climbed). Every test of what can be walked uses this one number.
+static const float AGENT_HEIGHT = 2.0f, AGENT_CLIMB = 1.25f, AGENT_RADIUS = 0.5f, MAX_SLOPE = 50.0f;
 
 // A_NARROW: ground in a walkway at most NARROW_DIST wide (ledges, planks, gaps between rocks), set after erosion
 enum Area : unsigned char { A_NULL = 0, A_GROUND = 1, A_SWIM = 2, A_INDOOR = 3, A_NARROW = 4 };
@@ -117,6 +121,7 @@ struct GeoTile {
 	std::vector<float> v;
 	std::vector<int> t, start, items;
 	std::vector<unsigned char> liquid; // per kept triangle: a water (or other liquid) surface
+	std::vector<unsigned char> indoor; // per kept triangle: ground inside a building or cave (the WMO group's indoor flag)
 	std::vector<float> cosn;           // per kept triangle: the cosine of its slope
 	std::vector<int> wt, wstart, witems; // with walls: the walls (steeper than the kept ones), bucketed the same way
 	bool load(const std::string& dir, int col, int row, bool walls = false) {
@@ -145,13 +150,22 @@ struct GeoTile {
 			std::vector<int>& tt = wall ? wt : t;
 			int ti = (int)(tt.size() / 3);
 			tt.push_back(g.t[i * 3]); tt.push_back(g.t[i * 3 + 1]); tt.push_back(g.t[i * 3 + 2]);
-			if (!wall) { liquid.push_back(g.a[i] == A_SWIM); cosn.push_back(fabsf(ny) / len); }
+			if (!wall) { liquid.push_back(g.a[i] == A_SWIM); indoor.push_back(g.a[i] == A_INDOOR); cosn.push_back(fabsf(ny) / len); }
 			int bx0 = std::max(0, (int)floorf((mnx - x0) / GEO_BUCKET)), bx1 = std::min(nb - 1, (int)floorf((mxx - x0) / GEO_BUCKET));
 			int bz0 = std::max(0, (int)floorf((mnz - z0) / GEO_BUCKET)), bz1 = std::min(nb - 1, (int)floorf((mxz - z0) / GEO_BUCKET));
 			for (int bz = bz0; bz <= bz1; bz++) for (int bx = bx0; bx <= bx1; bx++) (wall ? wbucket : bucket)[bz * nb + bx].push_back(ti);
 		}
 		for (int i = 0; i < nb * nb; i++) { start[i + 1] = start[i] + (int)bucket[i].size(); items.insert(items.end(), bucket[i].begin(), bucket[i].end()); }
 		for (int i = 0; walls && i < nb * nb; i++) { wstart[i + 1] = wstart[i] + (int)wbucket[i].size(); witems.insert(witems.end(), wbucket[i].begin(), wbucket[i].end()); }
+		// only the vertices the kept triangles use (the neighbourhood's are nine tiles' worth)
+		std::vector<int> remap(v.size() / 3, -1);
+		std::vector<float> nv;
+		for (std::vector<int>* tt : { &t, &wt }) for (int& i : *tt) {
+			if (remap[i] < 0) { remap[i] = (int)(nv.size() / 3); nv.insert(nv.end(), v.begin() + (size_t)i * 3, v.begin() + (size_t)i * 3 + 3); }
+			i = remap[i];
+		}
+		nv.shrink_to_fit(); v.swap(nv);
+		t.shrink_to_fit(); wt.shrink_to_fit(); liquid.shrink_to_fit(); indoor.shrink_to_fit(); cosn.shrink_to_fit();
 		return true;
 	}
 	// whether the segment from (x0, y, z0) to (x1, y, z1) goes through a wall (load with walls)
@@ -181,10 +195,11 @@ struct GeoTile {
 		return false;
 	}
 	// heights of the surfaces over recast (x, z); wet: whether each is a liquid's; cs: the cosine of each one's slope
-	void heightsAt(float x, float z, std::vector<float>& out, std::vector<unsigned char>* wet = nullptr, std::vector<float>* cs = nullptr) const {
+	void heightsAt(float x, float z, std::vector<float>& out, std::vector<unsigned char>* wet = nullptr, std::vector<float>* cs = nullptr, std::vector<unsigned char>* ind = nullptr) const {
 		out.clear();
 		if (wet) wet->clear();
 		if (cs) cs->clear();
+		if (ind) ind->clear();
 		int bx = (int)floorf((x - x0) / GEO_BUCKET), bz = (int)floorf((z - z0) / GEO_BUCKET);
 		if (bx < 0 || bz < 0 || bx >= nb || bz >= nb) return;
 		for (int k = start[bz * nb + bx], e = start[bz * nb + bx + 1]; k < e; k++) {
@@ -198,20 +213,38 @@ struct GeoTile {
 			out.push_back(a[1] + u * (b[1] - a[1]) + w * (c[1] - a[1]));
 			if (wet) wet->push_back(liquid[ti]);
 			if (cs) cs->push_back(cosn[ti]);
+			if (ind) ind->push_back(indoor[ti]);
 		}
 	}
 };
 
 static const float Builder_WALK_STEP = 2.0f; // Builder::WALK_STEP (Builder comes later)
 
+// Every tile's surfaces, each loaded when first asked for and kept, for all threads together: the graph's edge
+// checks jump about the map, and a GeoCache's few tiles would be loaded over and over (a continent is 3 to 4 GB).
+struct GeoStore {
+	std::string dir;
+	std::unique_ptr<GeoTile> tiles[64 * 64];
+	std::once_flag once[64 * 64];
+	GeoTile none;
+	const GeoTile* get(int col, int row) {
+		if (col < 0 || row < 0 || col > 63 || row > 63) return &none;
+		int i = col * 64 + row;
+		std::call_once(once[i], [&] { auto g = std::make_unique<GeoTile>(); g->load(dir, col, row); tiles[i] = std::move(g); });
+		return tiles[i].get();
+	}
+};
+
 // Per-thread cache of loaded GeoTiles (a few at a time: city tiles are big).
 struct GeoCache {
 	std::string dir;
 	bool walls = false; // load the walls too (walkTo)
+	GeoStore* store = nullptr; // the tiles come from there instead (no walls)
 	std::vector<std::pair<std::pair<int, int>, std::unique_ptr<GeoTile>>> tiles;
 	std::vector<float> hs;
 	const GeoTile* at(float rx, float rz) {
 		int col, row; tileOf(rx, rz, col, row);
+		if (store) return store->get(col, row);
 		for (size_t i = 0; i < tiles.size(); i++) if (tiles[i].first == std::make_pair(col, row)) {
 			if (i) std::swap(tiles[i], tiles[0]);
 			return tiles[0].second.get();
@@ -258,13 +291,15 @@ struct GeoCache {
 		return ground == -FLT_MAX ? h : ground;
 	}
 	// How far walkable ground going on from height h at (x, z) reaches in direction (dx, dz) (a unit axis), up to
-	// maxLen: eighth-yard steps up or down at most CLIMB (a stair, a kerb) onto ground no steeper than 55 degrees
-	// (or a bump in it) or water, over cracks under half a yard. The end is halfway past the last step.
+	// maxLen: eighth-yard steps up or down at most CLIMB (a stair, a kerb) or water, over cracks under half a yard,
+	// gaining or losing at most CLIMB in one go on ground steeper than MAX_SLOPE (a bump, a kerb's chamfer: not a
+	// bank, however gently the line slants up it; steepClimb's rule). The end is halfway past the last step taken,
+	// before the steep ground where that stops it.
 	std::vector<float> ecs;
 	float walkEdge(float x, float z, float h, float dx, float dz, float maxLen) {
 		static const float SUB = 0.125f, CRACK = 0.5f;
-		static const float COS_MAX = cosf(55.0f * (float)M_PI / 180), RISE_MAX = SUB * tanf(55.0f * (float)M_PI / 180) + 0.02f;
-		float cur = h, last = 0;
+		static const float COS_MAX = cosf(MAX_SLOPE * (float)M_PI / 180);
+		float cur = h, last = 0, up = 0, down = 0, upFrom = 0, downFrom = 0;
 		for (float d = SUB; d <= maxLen + 1e-4f; d += SUB) {
 			at(x + dx * d, z + dz * d)->heightsAt(x + dx * d, z + dz * d, hs, &wet, &ecs);
 			float best = -FLT_MAX, bcos = 1;
@@ -274,11 +309,79 @@ struct GeoCache {
 				if (d - last > CRACK) return last + SUB / 2;
 				continue;
 			}
-			if (bcos < COS_MAX && fabsf(best - cur) > RISE_MAX * (d - last) / SUB) return last + SUB / 2;
+			float rise = best - cur;
+			if (bcos < COS_MAX && rise > 0) { if (up == 0) upFrom = last; up += rise; } else up = 0;
+			if (bcos < COS_MAX && rise < 0) { if (down == 0) downFrom = last; down -= rise; } else down = 0;
+			if (up > AGENT_CLIMB) return upFrom + SUB / 2;
+			if (down > AGENT_CLIMB) return downFrom + SUB / 2;
 			cur = best;
 			last = d;
 		}
 		return maxLen;
+	}
+	// The most height a line from (ax, az) at height ay to (bx, bz) at by gains in one go over ground steeper than
+	// MAX_SLOPE, either way along it (an edge is walked both ways), walked like a player a fifth of a yard at a time:
+	// onto the highest ground at most CLIMB over the feet, over cracks, down where it drops. Stairs and kerbs gain
+	// their height at a riser, which is no surface, so they count nothing; swimming counts nothing, the bed from
+	// where the water is too shallow to swim does. -1 where the
+	// ground is lost or the line ends on another level than by. where: where the climb ends. trace: prints every step.
+	std::vector<float> scs;
+	float steepClimb(float ax, float az, float ay, float bx, float bz, float by, float* where, bool trace = false) {
+		static const float SUB = 0.2f, DROP = 2.0f, GAP = 0.75f, SWIM = 1.5f, END = 3.0f;
+		static const float cosMax = cosf(MAX_SLOPE * (float)M_PI / 180);
+		float len = sqrtf((bx - ax) * (bx - ax) + (bz - az) * (bz - az));
+		int n = std::max(1, (int)ceilf(len / SUB));
+		float cur = near(ax, az, ay, END, END), gap = 0, up = 0, down = 0, worst = 0, step = len / n;
+		float dx = (bx - ax) / std::max(len, 1e-3f), dz = (bz - az) / std::max(len, 1e-3f);
+		bool swam = false;
+		where[0] = ax; where[1] = az;
+		if (cur != cur) return -1.0f;
+		for (int k = 1; k <= n; k++) {
+			float px = ax + (bx - ax) * k / n, pz = az + (bz - az) * k / n;
+			at(px, pz)->heightsAt(px, pz, hs, &wet, &scs);
+			int best = -1;
+			for (size_t i = 0; i < hs.size(); i++) if (!wet[i] && hs[i] <= cur + AGENT_CLIMB && (best < 0 || hs[i] > hs[best])) best = (int)i;
+			float water = NAN; // the surface a swimmer is at: water more than SWIM over the ground
+			for (size_t i = 0; i < hs.size(); i++) if (wet[i] && hs[i] <= cur + AGENT_CLIMB + SWIM && (best < 0 || hs[i] > hs[best] + SWIM) && !(hs[i] < water)) water = hs[i];
+			if (water == water) { up = down = gap = 0; cur = water; swam = true; continue; }
+			if (best < 0) {
+				gap += step; up = down = 0;
+				if (gap > GAP) return -1.0f;
+				continue;
+			}
+			gap = 0;
+			float ground = hs[best];
+			bool steep = scs[best] < cosMax;
+			if (ground < cur - DROP) { // a crack between planks is no drop
+				float far = acrossCrack(px, pz, cur, dx, dz, DROP);
+				if (far > -FLT_MAX) { ground = far; steep = false; }
+			}
+			float rise = swam ? 0 : ground - cur; // a swimmer's feet come down onto the bed: no walk down it
+			swam = false;
+			up = steep && rise > 0 ? up + rise : 0;
+			down = steep && rise < 0 && rise > -DROP ? down - rise : 0;
+			if (std::max(up, down) > worst) { worst = std::max(up, down); where[0] = px; where[1] = pz; }
+			if (trace) printf("  %6.1f yd  height %7.2f  rise %+5.2f  surface %4.1f deg%s  up %.2f down %.2f\n", k * step, ground, rise, acosf(std::min(1.0f, scs[best])) * 180 / (float)M_PI, steep ? " steep" : "", up, down);
+			cur = ground;
+		}
+		return fabsf(cur - by) > END ? -1.0f : worst;
+	}
+	// steepClimb of the easiest of the line and the lines a yard to either side (a line may skim a rock or a tree
+	// that a player walks round; the sides only where the line itself climbs more than enough), or -1 where none
+	// keeps its ground. Over CLIMB: a player cannot walk it. The same whichever end comes first.
+	float steepClimb3(float ax, float az, float ay, float bx, float bz, float by, float enough, float* where) {
+		static const float SIDE = 1.0f;
+		// always from the same end: the walk follows the ground from where it starts, and two layers close over
+		// each other can make it differ by direction (the graph's builder and navbuild steep must agree)
+		if (bx < ax || (bx == ax && (bz < az || (bz == az && by < ay)))) { std::swap(ax, bx); std::swap(az, bz); std::swap(ay, by); }
+		float climb = steepClimb(ax, az, ay, bx, bz, by, where);
+		if (climb >= 0 && climb <= enough) return climb;
+		float len = sqrtf((bx - ax) * (bx - ax) + (bz - az) * (bz - az)), ox = -(bz - az) / std::max(len, 1e-3f) * SIDE, oz = (bx - ax) / std::max(len, 1e-3f) * SIDE;
+		for (int side = -1; side <= 1; side += 2) {
+			float at2[2], c = steepClimb(ax + ox * side, az + oz * side, ay, bx + ox * side, bz + oz * side, by, at2);
+			if (c >= 0 && (climb < 0 || c < climb)) { climb = c; where[0] = at2[0]; where[1] = at2[1]; }
+		}
+		return climb;
 	}
 	// The ground a player slides on from height h at (x, z) to (tx, tz): half-yard steps on the non-water surface
 	// nearest the last height within a 78-degree slope (walls are not surfaces), over cracks under half a yard;
@@ -312,6 +415,35 @@ struct GeoCache {
 		for (size_t i = 0; i < hs.size(); i++) if (!wet[i] && hs[i] > h + 0.3f && hs[i] < h + CLEAR) return false;
 		return true;
 	}
+	// What the game would say of a body standing (or swimming) at height h at (x, z): bit 1 indoors (the solid
+	// surface under the feet is a building's or a cave's inside), bit 2 swimming (h is the surface of water more
+	// than depth deep, with nothing solid between). 0 where no surface is within half a yard of h.
+	std::vector<unsigned char> tind;
+	int tags(float x, float z, float h, float depth) {
+		at(x, z)->heightsAt(x, z, hs, &wet, nullptr, &tind);
+		int best = -1;
+		for (size_t i = 0; i < hs.size(); i++) if (fabsf(hs[i] - h) <= 0.6f && (best < 0 || fabsf(hs[i] - h) < fabsf(hs[best] - h) - 1e-3f || (fabsf(fabsf(hs[i] - h) - fabsf(hs[best] - h)) <= 1e-3f && !wet[i]))) best = (int)i;
+		if (best < 0) return 0;
+		if (!wet[best]) return tind[best] ? 1 : 0;
+		float ground = -FLT_MAX;
+		for (size_t i = 0; i < hs.size(); i++) if (!wet[i] && hs[i] < hs[best] + 0.3f) ground = std::max(ground, hs[i]);
+		return hs[best] - ground > depth ? 2 : 0;
+	}
+	// How far the surface under a ground dot at height zi at (x, z) is from it: the distance to the surface nearest
+	// zi within a yard, or -1 where there is none or where something solid is over the dot within COVER yards (a
+	// fence, a stair's edge, a deck: the dot would be drawn into it).
+	float dotError(float x, float z, float zi) {
+		static const float REACH = 1.0f, COVER = 2.0f;
+		at(x, z)->heightsAt(x, z, hs, &wet);
+		float best = -1;
+		for (size_t i = 0; i < hs.size(); i++) {
+			float d = fabsf(hs[i] - zi);
+			if (d <= REACH && (best < 0 || d < best)) best = d;
+		}
+		if (best < 0) return -1;
+		for (size_t i = 0; i < hs.size(); i++) if (!wet[i] && hs[i] > zi + best + 0.3f && hs[i] < zi + COVER) return -1;
+		return best;
+	}
 	// whether water over (x, z) is more than depth above height h (a swimmer would be at its surface)
 	bool underWater(float x, float z, float h, float depth) {
 		at(x, z)->heightsAt(x, z, hs, &wet);
@@ -325,7 +457,7 @@ struct GeoCache {
 		return (c0 != c1 || r0 != r1) && at(ax, az)->wallHit(ax, az, bx, bz, y);
 	}
 	// A player walking from (x, z) at height h towards (tx, tz), in quarter-yard steps: onto the highest ground at
-	// most STEP_UP above the feet (a stair, a kerb) with room to stand, not up a slope steeper than 55 degrees, not
+	// most STEP_UP above the feet (a stair, a kerb) with room to stand, not up a slope steeper than MAX_SLOPE, not
 	// through a wall at body height, not off a drop of more than maxDrop (a careful player walks round it; a crack narrower than a body
 	// is no drop), swimming at the surface of water deeper than SWIM_DEPTH. Stops before the first step that cannot
 	// be taken; x, z, h are where it got to. Returns the share of the way walked; why: what stopped it (WALK_*).
@@ -334,7 +466,7 @@ struct GeoCache {
 	float walkTo(float& x, float& z, float& h, float tx, float tz, float maxDrop, int* why = nullptr) {
 		if (why) *why = WALK_DONE;
 		static const float SUB = 0.25f, STEP_UP = AGENT_CLIMB, SWIM_DEPTH = 1.5f, BODY = 0.3f;
-		static const float COS_MAX = cosf(55.0f * (float)M_PI / 180), RISE_MAX = SUB * tanf(55.0f * (float)M_PI / 180);
+		static const float COS_MAX = cosf(MAX_SLOPE * (float)M_PI / 180), RISE_MAX = SUB * tanf(MAX_SLOPE * (float)M_PI / 180);
 		float sx = x, sz = z, dx = tx - x, dz = tz - z, len = sqrtf(dx * dx + dz * dz);
 		if (len < 1e-3f) return 1;
 		int n = std::max(1, (int)ceilf(len / SUB));
@@ -604,6 +736,22 @@ struct Builder {
 	std::vector<Edge> edges;
 	std::vector<char> dead;
 	std::mutex m;
+	// The game's collision surfaces (graph <nav_dir> <out> <threads> <pois> <geo_dir>): with them no edge is made
+	// that a player cannot walk for the steepness of the ground under it (tooSteep), which the navmesh does not
+	// know of where the steep ground is small: one terrain triangle of 51 degrees on a hillside of 48, the side of
+	// a rock, a bank crossed at a slant.
+	std::unique_ptr<GeoStore> geo;
+	std::atomic<size_t> steepPairs{ 0 }, steepRoutes{ 0 };
+	GeoCache surfaces() { GeoCache gc; gc.store = geo.get(); return gc; }
+	// Whether the straight walk from a to b gains more than CLIMB in one go over ground steeper than MAX_SLOPE, on
+	// its line and a yard to either side of it (GeoCache::steepClimb3, what navbuild steep counts)
+	// where: recast x, z of the place the climb ends (the top of the steep ground)
+	bool tooSteep(GeoCache& gc, const float* a, const float* b, float* where = nullptr) {
+		if (!geo) return false;
+		float at[2];
+		return gc.steepClimb3(a[0], a[2], a[1], b[0], b[2], b[1], AGENT_CLIMB, where ? where : at) > AGENT_CLIMB;
+	}
+	bool tooSteep(GeoCache& gc, const Node& a, const Node& b, float* where = nullptr) { return tooSteep(gc, a.p, b.p, where); }
 
 	Builder() {
 		filter.setIncludeFlags(0xffff);
@@ -876,6 +1024,7 @@ struct Builder {
 		auto worker = [&]() {
 			dtNavMeshQuery* q = dtAllocNavMeshQuery();
 			q->init(nav, 4096);
+			GeoCache gc = surfaces();
 			std::vector<Edge> le;
 			std::vector<std::pair<int, int>> lm;
 			for (;;) {
@@ -896,6 +1045,9 @@ struct Builder {
 							// a line through water or a narrow walkway that neither end is in: the navmesh path
 							// (which pays for those) may know a better way, over a bridge or round a ledge
 							if (fl & ~(nodeFlag(a) | nodeFlag(b))) { if (near) lm.push_back({ (int)i, j }); }
+							// too steep to walk: the way round the steep ground is looked for with the routes round
+							// obstacles (repair, sideStep); else the two are joined over other nodes or not at all
+							else if (tooSteep(gc, a, b)) { steepPairs++; if (near) lm.push_back({ (int)i, j }); }
 							else le.push_back({ (int)i, j, fl });
 						} else {
 							if (near) lm.push_back({ (int)i, j });
@@ -915,7 +1067,9 @@ struct Builder {
 		std::sort(found.begin(), found.end(), [](const Edge& x, const Edge& y) { return x.a != y.a ? x.a < y.a : x.b < y.b; });
 		std::sort(missing.begin(), missing.end());
 		edges = found;
-		printf("direct edges: %zu, pairs to route around obstacles: %zu\n", edges.size(), missing.size());
+		printf("direct edges: %zu, pairs to route around obstacles: %zu", edges.size(), missing.size());
+		if (geo) printf(" (%zu straight walks left out: ground too steep to walk)", steepPairs.load());
+		printf("\n");
 		repair(missing, 1.2f, 8.0f, 0, false);
 	}
 
@@ -926,12 +1080,14 @@ struct Builder {
 	static constexpr float LONG_MIN = 150, LONG_MAX = 600, LONG_SPAN = 1.03f, LEG_COST = 10;
 	static const int LONG_PAIRS = 16; // per cell node, in as many directions
 	void longRuns() {
-		std::mt19937 rng(1);
 		std::uniform_real_distribution<float> u01(0, 1);
 		std::vector<std::pair<int, int>> pairs;
 		for (auto& kv : cells) for (int i : kv.second) {
 			const Node& a = nodes[i];
 			if (a.poi || dead[i]) continue;
+			// each node draws its directions and distances from a stream of its own, seeded by where it stands: with
+			// one stream for the whole map, a few nodes more in one place moved every long run after them on the map
+			std::mt19937 rng((uint32_t)lroundf(a.p[0] * 4) * 73856093u ^ (uint32_t)lroundf(a.p[1] * 4) * 19349663u ^ (uint32_t)lroundf(a.p[2] * 4) * 83492791u);
 			for (int k = 0; k < LONG_PAIRS; k++) {
 				float ang = 6.2831853f * (k + u01(rng)) / LONG_PAIRS, d = LONG_MIN + u01(rng) * (LONG_MAX - LONG_MIN);
 				float tx = a.p[0] + cosf(ang) * d, tz = a.p[2] + sinf(ang) * d;
@@ -953,6 +1109,38 @@ struct Builder {
 		printf("long runs: %zu edges added\n", edges.size() - before);
 	}
 
+	// The way round steep ground the straight walk from u to v runs into at `where` (tooSteep's): a point beside it,
+	// 2 to 11 yards to either side (the nearest that does), which both can be walked to and from in a straight line
+	// over ground that walks level and is not too steep. The navmesh knows no such way round: to it the steep ground
+	// is walkable (a terrain triangle of 51 degrees among ones of 48, the side of a rock), and its path is the
+	// straight line. flags: what the walk from u to v may go through (water, a narrow walkway); legFlags: what its
+	// two legs do.
+	std::atomic<size_t> sideSteps{ 0 };
+	bool sideStep(dtNavMeshQuery* q, GeoCache& gc, const Node& u, const Node& v, const float* where, unsigned char flags, Node& w, unsigned char* legFlags = nullptr) {
+		static const float STEPS[] = { 2, 3, 4, 6, 8, 11 };
+		float dx = v.p[0] - u.p[0], dz = v.p[2] - u.p[2], len = sqrtf(dx * dx + dz * dz);
+		if (len < 2 || !u.ref || !v.ref) return false;
+		float t = std::max(0.0f, std::min(1.0f, ((where[0] - u.p[0]) * dx + (where[1] - u.p[2]) * dz) / (len * len)));
+		for (float s : STEPS) for (int side = -1; side <= 1; side += 2) {
+			// (the ground beside the line may lie as much higher or lower as the steepest walkable slope takes it)
+			float c[3] = { where[0] - dz / len * s * side, u.p[1] + (v.p[1] - u.p[1]) * t, where[1] + dx / len * s * side };
+			const float ext[3] = { 0.5f, AGENT_CLIMB + s * 1.2f, 0.5f };
+			float p[3]; dtPolyRef ref = 0;
+			if (dtStatusFailed(q->findNearestPoly(c, ext, &filter, &ref, p)) || !ref || dtVdist2D(p, c) > 0.5f) continue;
+			w = Node{};
+			dtVcopy(w.p, p); w.ref = ref;
+			w.cx = (int)floorf(p[0] / CELL); w.cz = (int)floorf(p[2] / CELL); w.area = polyArea(ref);
+			unsigned char f1, f2; float at[3]; bool drop = false;
+			if (!nearlyStraight(q, u, w, f1) || !nearlyStraight(q, w, v, f2) || ((f1 | f2) & ~flags)) continue;
+			if (!walksLevel(q, u.p, w.p, at, drop) || !walksLevel(q, w.p, v.p, at, drop)) continue;
+			if (tooSteep(gc, u, w) || tooSteep(gc, w, v)) continue;
+			if (legFlags) { legFlags[0] = f1; legFlags[1] = f2; }
+			sideSteps++;
+			return true;
+		}
+		return false;
+	}
+
 	// Follows the navmesh path of each pair and adds it, its corners as nodes, unless the graph already has a
 	// way within stretch x its cost + slack (pairs of neighbouring cells without a straight walk: obstacles to
 	// route around; long runs). legCost: yards each leg costs on top of its length in that test. strict: a route
@@ -964,9 +1152,11 @@ struct Builder {
 		// fl: flags per segment; cost: length weighted by costOf, like the addon's search
 		struct Route { int a, b; float cost; std::vector<std::array<float, 3>> pts; std::vector<dtPolyRef> refs; std::vector<unsigned char> fl; };
 		std::vector<Route> routes;
+		steepRoutes = 0; sideSteps = 0;
 		auto worker = [&]() {
 			dtNavMeshQuery* q = dtAllocNavMeshQuery();
 			q->init(nav, 65535);
+			GeoCache gc = surfaces();
 			std::vector<Route> lr;
 			for (;;) {
 				size_t i = next++;
@@ -986,11 +1176,26 @@ struct Builder {
 					interior(q, cur.ref, cur.p); // corners sit exactly on the wall, where "away" has no direction
 					center(q, cur.ref, cur.p);
 					unsigned char f1, f2;
-					if (nearlyStraight(q, prev, cur, f1) && nearlyStraight(q, cur, nextN, f2)) {
+					if (nearlyStraight(q, prev, cur, f1) && nearlyStraight(q, cur, nextN, f2) && !tooSteep(gc, prev, cur) && !tooSteep(gc, cur, nextN)) {
 						r.pts[k] = { cur.p[0], cur.p[1], cur.p[2] };
 						r.refs[k] = cur.ref;
 					}
 				}
+				// a leg too steep to walk bends round the steep ground where a point beside it lets it (sideStep); else
+				// the navmesh's way is none
+				bool climbs = false;
+				for (size_t k = 0; k + 1 < r.pts.size() && !climbs; k++) {
+					Node u, v, w;
+					dtVcopy(u.p, r.pts[k].data()); u.ref = k == 0 ? a.ref : r.refs[k];
+					dtVcopy(v.p, r.pts[k + 1].data()); v.ref = k + 2 == r.pts.size() ? b.ref : r.refs[k + 1];
+					float where[2];
+					if (!tooSteep(gc, u, v, where)) continue;
+					if (!sideStep(q, gc, u, v, where, fl, w)) { climbs = true; break; }
+					r.pts.insert(r.pts.begin() + k + 1, { w.p[0], w.p[1], w.p[2] });
+					r.refs.insert(r.refs.begin() + k + 1, w.ref);
+					k++; // both of its legs are known to walk
+				}
+				if (climbs) { steepRoutes++; continue; }
 				size_t n = r.pts.size();
 				r.fl.assign(n - 1, fl);
 				r.cost = 0;
@@ -1054,6 +1259,7 @@ struct Builder {
 		};
 		dtNavMeshQuery* q = dtAllocNavMeshQuery();
 		q->init(nav, 8192);
+		GeoCache gc = surfaces();
 		size_t before = nodes.size(), used = 0, unsnapped = 0, unchecked = 0;
 		std::vector<int> near;
 		std::vector<int> orphans;
@@ -1071,8 +1277,8 @@ struct Builder {
 				snapTo(r.pts[k], near);
 				for (int c : near) {
 					unsigned char f;
-					bool fromPrev = c == ids[k - 1] || nearlyStraight(q, nodes[ids[k - 1]], nodes[c], f);
-					if (fromPrev && nearlyStraight(q, nodes[c], exactNext, f)) { id = c; break; }
+					bool fromPrev = c == ids[k - 1] || (nearlyStraight(q, nodes[ids[k - 1]], nodes[c], f) && !tooSteep(gc, nodes[ids[k - 1]], nodes[c]));
+					if (fromPrev && nearlyStraight(q, nodes[c], exactNext, f) && !tooSteep(gc, nodes[c], exactNext)) { id = c; break; }
 				}
 				if (id < 0) { id = newNode(r.pts[k], ref); if (!near.empty()) unsnapped++; }
 				ids[k] = id;
@@ -1098,6 +1304,7 @@ struct Builder {
 		printf("routes added: %zu of %zu; corners kept off a nearby node that could not see the route: %zu; "
 			"segments without a straight walk: %zu\n", used, routes.size(), unsnapped, unchecked);
 		printf("routed pairs: %zu, corner nodes added: %zu\n", routes.size(), nodes.size() - before - orphans.size());
+		if (geo) printf("legs too steep to walk bent round the steep ground: %zu; navmesh paths left out for one that could not be: %zu\n", sideSteps.load(), steepRoutes.load());
 		dead.resize(nodes.size(), 0);
 		for (int id : orphans) dead[id] = 1;
 	}
@@ -1285,6 +1492,7 @@ struct Builder {
 		std::sort(order.begin(), order.end(), [&](size_t x, size_t y) { return cost(edges[x]) < cost(edges[y]); });
 		dtNavMeshQuery* q = dtAllocNavMeshQuery();
 		q->init(nav, 65535);
+		GeoCache gc = surfaces();
 		size_t dropped = 0, replaced = 0, kept = 0;
 		std::vector<Edge> extra;
 		for (size_t i : order) {
@@ -1309,7 +1517,7 @@ struct Builder {
 			std::vector<unsigned char> fs(chain.size(), 0);
 			for (size_t k = 1; ok && k < chain.size(); k++) {
 				float at[3]; bool drop = false;
-				ok = nearlyStraight(q, chain[k - 1], chain[k], fs[k]) && walksLevel(q, chain[k - 1].p, chain[k].p, at, drop);
+				ok = nearlyStraight(q, chain[k - 1], chain[k], fs[k]) && walksLevel(q, chain[k - 1].p, chain[k].p, at, drop) && !tooSteep(gc, chain[k - 1], chain[k]);
 			}
 			if (!ok) { kept++; bad[i] = 0; add(e); continue; }
 			replaced++;
@@ -1336,7 +1544,8 @@ struct Builder {
 	// Shortcuts: corners of different routes that see each other often have no edge between them, and a route
 	// from one to the other zigzags over a third node. Node pairs up to SHORT_R yards apart whose way over the
 	// graph is more than SHORT_SPAN times as long as a direct edge get one, if it is a straight walk that walks
-	// level; shortest first, each only if the ones before have not made it a short way.
+	// level over ground not too steep, or two of those round steep ground (sideStep); shortest first, each only if
+	// the ones before have not made it a short way.
 	static constexpr float SHORT_R = 40, SHORT_SPAN = 1.2f;
 	void shortcuts() {
 		auto cost = [&](int a, int b, unsigned char fl) { return dtVdist(nodes[a].p, nodes[b].p) * costOf(fl); };
@@ -1349,12 +1558,16 @@ struct Builder {
 		std::map<std::pair<int, int>, std::vector<int>> grid;
 		for (size_t i = 0; i < nodes.size(); i++)
 			if (!dead[i]) grid[{ (int)floorf(nodes[i].p[0] / SHORT_R), (int)floorf(nodes[i].p[2] / SHORT_R) }].push_back((int)i);
-		struct Cand { int a, b; float d; unsigned char fl; };
+		// via: not straight, which is too steep to walk, but round the steep ground by the point w (sideStep); d is
+		// then the length of the two legs and fl, fl2 their flags
+		struct Cand { int a, b; float d; unsigned char fl; bool via; unsigned char fl2; Node w; };
 		std::vector<Cand> cands;
+		sideSteps = 0;
 		std::atomic<size_t> next{ 0 };
 		auto worker = [&]() {
 			dtNavMeshQuery* q = dtAllocNavMeshQuery();
 			q->init(nav, 4096);
+			GeoCache gc = surfaces();
 			std::vector<float> dist(nodes.size(), FLT_MAX);
 			std::vector<int> touched;
 			std::priority_queue<std::pair<float, int>, std::vector<std::pair<float, int>>, std::greater<>> pq;
@@ -1392,7 +1605,14 @@ struct Builder {
 						if (d > SHORT_R || d < 1 || near((int)a, b, d * SHORT_SPAN)) continue;
 						unsigned char fl; float at[3]; bool drop = false;
 						if (!nearlyStraight(q, na, nb, fl) || (fl & ~(nodeFlag(na) | nodeFlag(nb))) || !walksLevel(q, na.p, nb.p, at, drop)) continue;
-						local.push_back({ (int)a, b, d, fl });
+						Cand c{ (int)a, b, d, fl, false, 0, {} };
+						float where[2]; unsigned char lf[2];
+						if (tooSteep(gc, na, nb, where)) {
+							if (!sideStep(q, gc, na, nb, where, nodeFlag(na) | nodeFlag(nb), c.w, lf)) continue;
+							c.via = true; c.fl = lf[0]; c.fl2 = lf[1];
+							c.d = dtVdist(na.p, c.w.p) + dtVdist(c.w.p, nb.p);
+						}
+						local.push_back(c);
 					}
 				}
 			}
@@ -1404,29 +1624,45 @@ struct Builder {
 		for (int i = 0; i < threads; i++) pool.emplace_back(worker);
 		for (auto& t : pool) t.join();
 		std::sort(cands.begin(), cands.end(), [](const Cand& x, const Cand& y) { return x.d != y.d ? x.d < y.d : x.a != y.a ? x.a < y.a : x.b < y.b; });
-		size_t added = 0;
+		size_t added = 0, bent = 0;
 		for (auto& c : cands) {
+			if (c.via) {
+				float w1 = dtVdist(nodes[c.a].p, c.w.p) * costOf(c.fl), w2 = dtVdist(c.w.p, nodes[c.b].p) * costOf(c.fl2);
+				if (within(adj, c.a, c.b, (w1 + w2) * SHORT_SPAN)) continue;
+				int id = (int)nodes.size();
+				nodes.push_back(c.w); dead.push_back(0); adj.emplace_back();
+				edges.push_back({ c.a, id, c.fl }); edges.push_back({ id, c.b, c.fl2 });
+				adj[c.a].push_back({ id, w1 }); adj[id].push_back({ c.a, w1 });
+				adj[id].push_back({ c.b, w2 }); adj[c.b].push_back({ id, w2 });
+				added++; bent++;
+				continue;
+			}
 			float w = cost(c.a, c.b, c.fl);
 			if (within(adj, c.a, c.b, w * SHORT_SPAN)) continue;
 			edges.push_back({ c.a, c.b, c.fl });
 			adj[c.a].push_back({ c.b, w }); adj[c.b].push_back({ c.a, w });
 			added++;
 		}
-		printf("shortcuts: %zu candidates, %zu added\n", cands.size(), added);
+		printf("shortcuts: %zu candidates, %zu added", cands.size(), added);
+		if (geo) printf(" (%zu of them round ground too steep to walk straight over, by a point beside it)", bent);
+		printf("\n");
 	}
 
-	// Every edge must still be a (nearly) straight walk; reports the ones that are not.
+	// Every edge must still be a (nearly) straight walk, over ground not too steep; reports the ones that are not.
 	void verify() {
-		std::atomic<size_t> next{ 0 }, bad{ 0 };
+		std::atomic<size_t> next{ 0 }, bad{ 0 }, climbs{ 0 };
 		auto worker = [&]() {
 			dtNavMeshQuery* q = dtAllocNavMeshQuery();
 			q->init(nav, 4096);
+			GeoCache gc = surfaces();
 			for (;;) {
 				size_t i = next++;
 				if (i >= edges.size()) break;
 				const Edge& e = edges[i];
 				unsigned char fl;
-				if (dead[e.a] || dead[e.b] || nearlyStraight(q, nodes[e.a], nodes[e.b], fl)) continue;
+				if (dead[e.a] || dead[e.b]) continue;
+				if (tooSteep(gc, nodes[e.a], nodes[e.b])) climbs++;
+				if (nearlyStraight(q, nodes[e.a], nodes[e.b], fl)) continue;
 				if (bad++ < 10) {
 					std::lock_guard<std::mutex> l(m);
 					const float* a = nodes[e.a].p; const float* b = nodes[e.b].p;
@@ -1439,22 +1675,27 @@ struct Builder {
 		for (int i = 0; i < threads; i++) pool.emplace_back(worker);
 		for (auto& t : pool) t.join();
 		printf("edges without a straight walk: %zu of %zu\n", bad.load(), edges.size());
+		if (geo) printf("edges over ground too steep to walk: %zu\n", climbs.load());
 	}
 
-	// Route corners with two neighbours that can see each other are dropped, joining the neighbours directly.
+	// Route corners with two neighbours that can see each other, over ground a player can walk, are dropped, joining
+	// the neighbours directly. Not a point of interest's node: a route to a quest giver ends on it (before 0.8.0 one
+	// in sixteen of them was dropped here, and the route ended on the nearest other node, some yards off).
 	void simplify() {
 		std::vector<std::map<int, unsigned char>> adj(nodes.size());
 		for (auto& e : edges) if (e.a != e.b) { adj[e.a][e.b] = e.flags; adj[e.b][e.a] = e.flags; }
 		dtNavMeshQuery* q = dtAllocNavMeshQuery();
 		q->init(nav, 4096);
+		GeoCache gc = surfaces();
 		size_t removed = 0;
 		for (bool changed = true; changed;) {
 			changed = false;
 			for (size_t v = 0; v < nodes.size(); v++) {
-				if (adj[v].size() != 2) continue;
+				if (adj[v].size() != 2 || nodes[v].poi) continue;
 				int a = adj[v].begin()->first, b = std::next(adj[v].begin())->first;
 				unsigned char fl, own = adj[v][a] | adj[v][b];
 				if (!nearlyStraight(q, nodes[a], nodes[b], fl) || (fl & ~own)) continue; // no shortcut through water or a ledge
+				if (tooSteep(gc, nodes[a], nodes[b])) continue; // the corner is the way round a bank
 				fl |= own;
 				adj[a].erase((int)v); adj[b].erase((int)v); adj[v].clear();
 				adj[a][b] = fl; adj[b][a] = fl;
@@ -1599,7 +1840,7 @@ struct Builder {
 };
 
 int main(int argc, char** argv) {
-	if (argc < 5) { fprintf(stderr, "usage: navbuild tiles <geo_dir> <nav_dir> <threads> | graph <nav_dir> <out> <threads>\n"); return 1; }
+	if (argc < 5) { fprintf(stderr, "usage: navbuild tiles <geo_dir> <nav_dir> <threads> | graph <nav_dir> <out> <threads> [<pois> [<geo_dir>]]\n"); return 1; }
 	std::string cmd = argv[1];
 	int threads = atoi(argv[4]);
 	if (cmd == "tiles") return cmdTiles(argv[2], argv[3], threads);
@@ -1657,6 +1898,19 @@ int main(int argc, char** argv) {
 		bool level = b.walksLevel(q, n[0].p, n[1].p, at, drop);
 		printf("walks level %d%s\n", level, level ? "" : drop ? " (drop)" : " (hole)");
 		if (!level) printf("  lost at (%.1f %.1f %.1f)\n", at[2], at[0], at[1]);
+		if (getenv("LINE_GEO")) { // LINE_GEO=<geo_dir>: and whether the ground is too steep to walk, and the way round it
+			b.geo = std::make_unique<GeoStore>(); b.geo->dir = getenv("LINE_GEO");
+			GeoCache gc = b.surfaces();
+			float where[2]; Node w;
+			bool steep = b.tooSteep(gc, n[0], n[1], where);
+			printf("too steep %d", steep);
+			if (steep) {
+				printf(", the climb ends at (%.1f %.1f)", where[1], where[0]);
+				if (b.sideStep(q, gc, n[0], n[1], where, 0xff, w)) printf("; round it by (%.1f %.1f %.1f)", w.p[2], w.p[0], w.p[1]);
+				else printf("; no way round within 11 yd");
+			}
+			printf("\n");
+		}
 		if (getenv("LINE_PROFILE")) { // every walkable layer under the line, every yard: "profile <yards> <height>..."
 			float d = dtVdist2D(n[0].p, n[1].p);
 			for (int k = 0; k <= (int)d; k++) {
@@ -1780,14 +2034,24 @@ int main(int argc, char** argv) {
 		// edges, and narrow walkways may fall between points) get the surface continuing a neighbour's layer. Under
 		// water only the surface counts (a swimmer stays on it). No layer where a player has no room to stand.
 		// Each walkable layer also says where it ends towards each of its 4 neighbours that has no layer going on from
-		// it (GeoCache::walkEdge: a drop, a slope too steep to walk, the end of a walkway), in 2/7 yards.
+		// it, or one across ground it cannot be walked to over (GeoCache::walkEdge: a drop, a slope too steep to walk,
+		// the end of a walkway), in 2/7 yards.
 		// The steep grid: the ground within FLOOD points of walkable ground that is too steep to walk but a player
 		// slides on (an embankment, a hillside), followed from the walkable layers over the collision surfaces.
-		// HGT3 file: cell count, then per cell: cx, cy (int32), WG_PER x WG_PER walkable layer counts (uint8, rows of
+		// Each walkable layer also has its tags (GeoCache::tags: 1 indoors, 2 deep water's surface), for the game's
+		// IsIndoors() and IsSwimming() to tell layers apart by.
+		// Each layer also says how far the add-on's blend of the grid is from the real surface in the grid square
+		// from its point on (dotError, in sixteenths of a yard, 255 where no ground dot may be drawn).
+		// HGT5 file: cell count, then per cell: cx, cy (int32), WG_PER x WG_PER walkable layer counts (uint8, rows of
 		// x), their heights (float32), their edges (uint16: 3 bits per direction +x, -x, +y, -y from the low bits, 7
-		// for none), the steep grid's layer counts (uint8) and heights (float32).
+		// for none), their tags (uint8), their squares' dot errors (uint8), the steep grid's layer counts (uint8) and heights (float32).
 		static const float WG_HS = 2.0f, OFF = 17100.0f, MERGE = 1.5f, SNAP = 1.0f, SNAP_BELOW = 2.5f, GROW = 1.25f, UNDER_WATER = 40.0f, REACH_POLY = 1.0f, SWIM_DEPTH = 1.5f;
 		static const float FIT = 1.3f + 1.3f * WG_HS; // the addon's CLIMB + SLOPE x one grid step: a neighbour's layer goes on from this one
+		// A neighbour's layer more than GENTLE yards higher or lower may still be this one going on (a stair, a ramp,
+		// a hillside) or lie across a bank too steep to walk, straight up or at a slant: the walk towards it says
+		// which, and where the layer ends if it does. Not more than CLIMB apart, it cannot gain more than CLIMB in
+		// one go on steep ground.
+		static const float GENTLE = AGENT_CLIMB;
 		static const int WG_PER = 32, MAX_LAYERS = 6, FLOOD = 6, BORD = FLOOD + 1, BW = WG_PER + 2 * BORD;
 		Builder b;
 		b.nav = loadNavMesh(argv[2]);
@@ -1801,11 +2065,11 @@ int main(int argc, char** argv) {
 			minx = std::min(minx, (int)floorf((t->header->bmin[0] + OFF) / CELL)); maxx = std::max(maxx, (int)floorf((t->header->bmax[0] + OFF) / CELL));
 			minz = std::min(minz, (int)floorf((t->header->bmin[2] + OFF) / CELL)); maxz = std::max(maxz, (int)floorf((t->header->bmax[2] + OFF) / CELL));
 		}
-		struct Cell { int cx, cy; unsigned char n[WG_PER * WG_PER], sn[WG_PER * WG_PER]; std::vector<float> h, sh; std::vector<uint16_t> e; };
+		struct Cell { int cx, cy; unsigned char n[WG_PER * WG_PER], sn[WG_PER * WG_PER]; std::vector<float> h, sh; std::vector<uint16_t> e; std::vector<unsigned char> tg, de; };
 		std::vector<Cell> out;
 		std::mutex om;
 		std::atomic<int> nextBand{ minz };
-		std::atomic<long> samples{ 0 }, grown{ 0 }, snapped{ 0 }, layered{ 0 }, edged{ 0 }, steepPts{ 0 }, cramped{ 0 };
+		std::atomic<long> samples{ 0 }, grown{ 0 }, snapped{ 0 }, layered{ 0 }, edged{ 0 }, steepPts{ 0 }, cramped{ 0 }, tagIn{ 0 }, tagWater{ 0 }, drawable{ 0 };
 		static const int BAND = 8;
 		int box[4] = { INT32_MIN, INT32_MIN, INT32_MAX, INT32_MAX }; // WG_BOX="cx0 cy0 cx1 cy1": only those cells (a test build)
 		if (getenv("WG_BOX")) sscanf(getenv("WG_BOX"), "%d %d %d %d", &box[0], &box[1], &box[2], &box[3]);
@@ -1938,7 +2202,7 @@ int main(int argc, char** argv) {
 							queue.push_back({ vi, vj, hv, u.d + 1 });
 						}
 					}
-					Cell cell{ cx, cy, {}, {}, {}, {}, {} };
+					Cell cell{ cx, cy, {}, {}, {}, {}, {}, {}, {} };
 					bool hit = false;
 					static const int DI[4] = { 1, -1, 0, 0 }, DJ[4] = { 0, 0, 1, -1 };
 					for (int j = 0; j < WG_PER; j++) for (int i = 0; i < WG_PER; i++) {
@@ -1951,13 +2215,46 @@ int main(int argc, char** argv) {
 							uint16_t code = 0;
 							for (int d = 0; d < 4; d++) {
 								int c7 = 7;
-								if (!fits(walk[P(i + DI[d], j + DJ[d])], h, FIT)) {
+								if (!fits(walk[P(i + DI[d], j + DJ[d])], h, GENTLE)) {
 									float len = gc.walkEdge(p[0], p[2], h, (float)DI[d], (float)DJ[d], WG_HS);
 									if (len < WG_HS) { c7 = std::min(6, (int)floorf(len * 7 / WG_HS)); edged++; }
 								}
 								code |= (uint16_t)(c7 << (3 * d));
 							}
 							cell.e.push_back(code);
+							int tg = gc.tags(p[0], p[2], h, SWIM_DEPTH);
+							cell.tg.push_back((unsigned char)tg);
+							if (tg & 1) tagIn++;
+							if (tg & 2) tagWater++;
+							// How far the add-on's ground in the grid square from this point towards +x, +y is from the
+							// real one: the add-on blends the four corners' layers (in quarter yards), sampled here every
+							// half yard against the collision surface. In sixteenths of a yard; 255 where a corner has no
+							// layer going on from this one, a sample has no surface near, or something is over it.
+							auto quarter = [](float v) { return roundf(v * 4) / 4; };
+							float c[4] = { quarter(h), 0, 0, 0 };
+							bool whole = true, flat = (tg & 2) != 0;
+							for (int k = 1; k < 4 && whole; k++) {
+								const std::vector<float>& N = walk[P(i + (k & 1), j + (k >> 1))];
+								float bn = NAN;
+								for (float o : N) if (bn != bn || fabsf(quarter(o) - c[0]) < fabsf(bn - c[0])) bn = quarter(o);
+								if (bn != bn || fabsf(bn - c[0]) > FIT) whole = false;
+								c[k] = bn;
+								flat = flat && bn == c[0];
+							}
+							float worst = whole ? 0 : -1;
+							for (int b2 = 0; b2 < 4 && whole && !flat && worst >= 0; b2++) for (int a2 = 0; a2 < 4 && worst >= 0; a2++) {
+								if (!a2 && !b2) continue;
+								float fx = a2 * 0.25f, fy = b2 * 0.25f;
+								float zi = c[0] * (1 - fx) * (1 - fy) + c[1] * fx * (1 - fy) + c[2] * (1 - fx) * fy + c[3] * fx * fy;
+								float d = gc.dotError(p[0] + fx * WG_HS, p[2] + fy * WG_HS, zi);
+								worst = d < 0 ? -1 : std::max(worst, d);
+							}
+							if (worst >= 0) { // the corner itself (its height is a surface's, but something may be over it)
+								float d = gc.dotError(p[0], p[2], c[0]);
+								worst = d < 0 ? -1 : std::max(worst, d);
+							}
+							cell.de.push_back(worst < 0 ? 255 : (unsigned char)std::min(254, (int)ceilf(worst * 16)));
+							if (worst >= 0 && worst <= 0.3f) drawable++;
 						}
 						std::vector<float> S = steep[P(i, j)];
 						std::sort(S.begin(), S.end());
@@ -1980,7 +2277,7 @@ int main(int argc, char** argv) {
 		std::sort(out.begin(), out.end(), [](const Cell& a, const Cell& c) { return a.cy != c.cy ? a.cy < c.cy : a.cx < c.cx; });
 		FILE* f = fopen(argv[3], "wb");
 		uint32_t nc = (uint32_t)out.size();
-		fwrite("HGT3", 1, 4, f);
+		fwrite("HGT5", 1, 4, f);
 		fwrite(&nc, 4, 1, f);
 		for (auto& cl : out) {
 			int32_t xy[2] = { cl.cx, cl.cy };
@@ -1988,12 +2285,143 @@ int main(int argc, char** argv) {
 			fwrite(cl.n, 1, WG_PER * WG_PER, f);
 			fwrite(cl.h.data(), 4, cl.h.size(), f);
 			fwrite(cl.e.data(), 2, cl.e.size(), f);
+			fwrite(cl.tg.data(), 1, cl.tg.size(), f);
+			fwrite(cl.de.data(), 1, cl.de.size(), f);
 			fwrite(cl.sn, 1, WG_PER * WG_PER, f);
 			fwrite(cl.sh.data(), 4, cl.sh.size(), f);
 		}
 		fclose(f);
-		printf("walk grid: %u cells, %ld points with ground (%ld snapped to a surface, %ld grown from a neighbour), %ld with more than one layer, %ld layers left out without room to stand, %ld edges, %ld points of steep ground\n",
-			nc, samples.load(), snapped.load(), grown.load(), layered.load(), cramped.load(), edged.load(), steepPts.load());
+		printf("walk grid: %u cells, %ld points with ground (%ld snapped to a surface, %ld grown from a neighbour), %ld with more than one layer, %ld layers left out without room to stand, %ld edges, %ld points of steep ground, %ld layers indoors, %ld deep water, %ld grid squares within 0.3 yd of the surface\n",
+			nc, samples.load(), snapped.load(), grown.load(), layered.load(), cramped.load(), edged.load(), steepPts.load(), tagIn.load(), tagWater.load(), drawable.load());
+		return 0;
+	}
+	if (cmd == "clear") { // navbuild clear <nav_dir> <in.hgt5> <out.hgt5> <threads>: the walk grid's open squares
+		// Sets tag bit 8 on every layer whose grid square (from its point towards +x, +y) is open ground: its four
+		// corners are on the layer and every half yard of it lies on the navmesh at the layer's height, on plain
+		// ground of a walkable piece of at least MIN_ISLAND (no water to swim, no narrow walkway). The navmesh keeps
+		// AGENT_RADIUS off whatever a body does not pass (a wall, a fence, a trunk, a ledge) and has no ground too
+		// steep to walk; the grid's heights alone do not say so (there is ground on both sides of a fence, and
+		// points the navmesh misses are grown from their neighbours). A straight line that stays on one layer's
+		// open squares is a walk: the add-on pulls its routes straight over them (Graph.lua, "Straight over open
+		// ground"). in and out may be the same file.
+		static const float WG_HS = 2.0f, OFF = 17100.0f, FIT = 1.3f + 1.3f * WG_HS, NEAR_H = 2.5f, ON = 0.06f;
+		static const int WG_PER = 32, NP = WG_PER * WG_PER;
+		Builder b;
+		b.nav = loadNavMesh(argv[2]);
+		if (!b.nav) return 1;
+		b.labelComponents();
+		struct Cell { int32_t cx, cy; unsigned char n[NP], sn[NP]; std::vector<float> h, sh; std::vector<uint16_t> e; std::vector<unsigned char> tg, de; uint32_t first[NP]; };
+		FILE* f = fopen(argv[3], "rb");
+		char magic[4];
+		uint32_t nc = 0;
+		if (!f || fread(magic, 1, 4, f) != 4 || memcmp(magic, "HGT5", 4) || fread(&nc, 4, 1, f) != 1) { fprintf(stderr, "%s: not an .hgt5\n", argv[3]); return 1; }
+		std::vector<Cell> cells(nc);
+		std::unordered_map<int64_t, uint32_t> index;
+		bool ok = true;
+		for (uint32_t ci = 0; ci < nc && ok; ci++) {
+			Cell& c = cells[ci];
+			int32_t xy[2];
+			ok = fread(xy, 4, 2, f) == 2 && fread(c.n, 1, NP, f) == (size_t)NP;
+			c.cx = xy[0]; c.cy = xy[1];
+			size_t k = 0;
+			for (int i = 0; i < NP; i++) { c.first[i] = (uint32_t)k; k += c.n[i]; }
+			c.h.resize(k); c.e.resize(k); c.tg.resize(k); c.de.resize(k);
+			ok = ok && fread(c.h.data(), 4, k, f) == k && fread(c.e.data(), 2, k, f) == k && fread(c.tg.data(), 1, k, f) == k && fread(c.de.data(), 1, k, f) == k
+				&& fread(c.sn, 1, NP, f) == (size_t)NP;
+			size_t ks = 0;
+			for (int i = 0; i < NP; i++) ks += c.sn[i];
+			c.sh.resize(ks);
+			ok = ok && fread(c.sh.data(), 4, ks, f) == ks;
+			index[(int64_t)c.cy * 100000 + c.cx] = ci;
+		}
+		fclose(f);
+		if (!ok) { fprintf(stderr, "%s: cut short\n", argv[3]); return 1; }
+		auto quarter = [](float v) { return roundf(v * 4) / 4; };
+		// the layer at global grid point (gi, gj) nearest height q, in quarter yards; NAN without one within FIT
+		auto layerAt = [&](int gi, int gj, float q) {
+			int cx = gi >= 0 ? gi / WG_PER : -((-gi + WG_PER - 1) / WG_PER), cy = gj >= 0 ? gj / WG_PER : -((-gj + WG_PER - 1) / WG_PER);
+			auto it = index.find((int64_t)cy * 100000 + cx);
+			if (it == index.end()) return NAN;
+			const Cell& c = cells[it->second];
+			int idx = (gj - cy * WG_PER) * WG_PER + gi - cx * WG_PER;
+			float best = NAN;
+			for (int l = 0; l < c.n[idx]; l++) { float o = quarter(c.h[c.first[idx] + l]); if (best != best || fabsf(o - q) < fabsf(best - q)) best = o; }
+			return best == best && fabsf(best - q) <= FIT ? best : NAN;
+		};
+		std::atomic<uint32_t> next{ 0 };
+		std::atomic<long> land{ 0 }, open{ 0 };
+		auto worker = [&]() {
+			dtNavMeshQuery* q = dtAllocNavMeshQuery();
+			q->init(b.nav, 4096);
+			dtPolyRef found[256], refs[256];
+			for (;;) {
+				uint32_t ci = next.fetch_add(1);
+				if (ci >= nc) break;
+				Cell& c = cells[ci];
+				for (int j = 0; j < WG_PER; j++) for (int i = 0; i < WG_PER; i++) {
+					int idx = j * WG_PER + i;
+					if (!c.n[idx]) continue;
+					float x = c.cx * CELL - OFF + i * WG_HS, z = c.cy * CELL - OFF + j * WG_HS;
+					int gi = c.cx * WG_PER + i, gj = c.cy * WG_PER + j;
+					int nr = -1; // the square's ground polygons, looked up for its first dry layer
+					for (int l = 0; l < c.n[idx]; l++) {
+						unsigned char& tg = c.tg[c.first[idx] + l];
+						tg &= (unsigned char)~8;
+						if (tg & 2) continue;
+						land++;
+						float h[4] = { quarter(c.h[c.first[idx] + l]), 0, 0, 0 };
+						h[1] = layerAt(gi + 1, gj, h[0]); h[2] = layerAt(gi, gj + 1, h[0]); h[3] = layerAt(gi + 1, gj + 1, h[0]);
+						if (h[1] != h[1] || h[2] != h[2] || h[3] != h[3]) continue;
+						if (nr < 0) {
+							float mid[3] = { x + WG_HS / 2, 0, z + WG_HS / 2 }, ext[3] = { WG_HS / 2 + 0.05f, 5000, WG_HS / 2 + 0.05f };
+							int m = 0;
+							q->queryPolygons(mid, ext, &b.filter, found, &m, 256);
+							nr = 0;
+							for (int k = 0; k < m; k++) {
+								int comp = b.compOf(found[k]);
+								unsigned char area = b.polyArea(found[k]);
+								if (comp >= 0 && b.compArea[comp] >= MIN_ISLAND && (area == A_GROUND || area == A_INDOOR)) refs[nr++] = found[k];
+							}
+						}
+						bool all = nr > 0;
+						for (int sb = 0; sb <= 4 && all; sb++) for (int sa = 0; sa <= 4 && all; sa++) {
+							float fx = sa * 0.25f, fy = sb * 0.25f;
+							float pos[3] = { x + fx * WG_HS, h[0] * (1 - fx) * (1 - fy) + h[1] * fx * (1 - fy) + h[2] * (1 - fx) * fy + h[3] * fx * fy, z + fy * WG_HS };
+							bool on = false;
+							for (int k = 0; k < nr && !on; k++) {
+								float cp[3];
+								bool over = false;
+								if (dtStatusFailed(q->closestPointOnPoly(refs[k], pos, cp, &over))) continue;
+								on = (over || dtVdist2D(cp, pos) <= ON) && fabsf(cp[1] - pos[1]) <= NEAR_H;
+							}
+							all = on;
+						}
+						if (all) { tg |= 8; open++; }
+					}
+				}
+			}
+			dtFreeNavMeshQuery(q);
+		};
+		std::vector<std::thread> pool;
+		for (int i = 0; i < std::max(1, atoi(argv[5])); i++) pool.emplace_back(worker);
+		for (auto& t : pool) t.join();
+		f = fopen(argv[4], "wb");
+		if (!f) return 1;
+		fwrite("HGT5", 1, 4, f);
+		fwrite(&nc, 4, 1, f);
+		for (auto& cl : cells) {
+			int32_t xy[2] = { cl.cx, cl.cy };
+			fwrite(xy, 4, 2, f);
+			fwrite(cl.n, 1, NP, f);
+			fwrite(cl.h.data(), 4, cl.h.size(), f);
+			fwrite(cl.e.data(), 2, cl.e.size(), f);
+			fwrite(cl.tg.data(), 1, cl.tg.size(), f);
+			fwrite(cl.de.data(), 1, cl.de.size(), f);
+			fwrite(cl.sn, 1, NP, f);
+			fwrite(cl.sh.data(), 4, cl.sh.size(), f);
+		}
+		fclose(f);
+		printf("open ground: %ld of %ld grid squares on land (%.1f%%)\n", open.load(), land.load(), 100.0 * open / std::max(1L, land.load()));
 		return 0;
 	}
 	if (cmd == "geoat") { // navbuild geoat <geo_dir> <hbdX> <hbdY>: the collision surfaces over a point
@@ -2011,7 +2439,8 @@ int main(int argc, char** argv) {
 	}
 	if (cmd == "geoserve") { // navbuild geoserve <geo_dir> - -: answers tools/simdots.lua on stdin/stdout, a line each
 		// (HereBeDragons x y): "w x y h tx ty maxDrop" -> "x y h share why" (GeoCache::walkTo, a real player's walk),
-		// "n x y h r" -> the surface nearest h within r, or nan
+		// "n x y h r" -> the surface nearest h within r, or nan; "t x y h" -> "indoors swimming" (1 or 0 each) as the
+		// game would say of a player at height h there (GeoCache::tags)
 		GeoCache gc{ argv[2] };
 		gc.walls = true;
 		char line[256];
@@ -2023,6 +2452,9 @@ int main(int argc, char** argv) {
 				printf("%.3f %.3f %.3f %.3f %d\n", x, y, h, share, why);
 			} else if (line[0] == 'n' && sscanf(line + 2, "%f %f %f %f", &x, &y, &h, &d) == 4) {
 				printf("%.3f\n", gc.near(x, y, h, d, d));
+			} else if (line[0] == 't' && sscanf(line + 2, "%f %f %f", &x, &y, &h) == 3) {
+				int tg = gc.tags(x, y, h, 1.5f);
+				printf("%d %d\n", tg & 1, (tg >> 1) & 1);
 			} else printf("?\n");
 			fflush(stdout);
 		}
@@ -2156,6 +2588,77 @@ int main(int argc, char** argv) {
 		printf("simtruth: %zu routes\n", routes.size());
 		return 0;
 	}
+	if (cmd == "steepline") { // navbuild steepline <geo_dir> <hbdX1> <hbdY1> <z1> <hbdX2> <hbdY2> <z2>: steep's walk of one line, step by step
+		if (argc < 9) return 1;
+		GeoCache gc{ argv[2] };
+		float at[2], c = gc.steepClimb((float)atof(argv[3]), (float)atof(argv[4]), (float)atof(argv[5]), (float)atof(argv[6]), (float)atof(argv[7]), (float)atof(argv[8]), at, true);
+		printf("climb %.2f at %.1f %.1f\n", c, at[0], at[1]);
+		return 0;
+	}
+	if (cmd == "steep") { // navbuild steep <graph> <geo_dir> <threads> [worst.tsv]: ground too steep to walk under the graph's edges
+		// Walks every edge on the collision surfaces a fifth of a yard at a time like a player (onto the highest
+		// ground at most CLIMB over the feet) and adds up the height it gains in one go over ground steeper than
+		// MAX_SLOPE, in either direction (an edge is walked both ways): a player cannot climb that. Stairs and kerbs
+		// gain their height at a riser, which is no surface, so they count nothing; swimming counts nothing; of the
+		// edge's line and the lines a yard to either side, the easiest counts (a player walks round a rock).
+		// Prints how many edges climb more than 0.5, 1.25 and 2.5 yards so; worst.tsv gets the ones over 1.25:
+		// "climb hbdX1 hbdY1 z1 hbdX2 hbdY2 z2 hbdXat hbdYat", the worst first.
+		FILE* f = fopen(argv[2], "rb");
+		if (!f) return 1;
+		char magic[4]; uint32_t nn = 0, ne = 0;
+		if (fread(magic, 1, 4, f) != 4 || memcmp(magic, "GRF1", 4) || fread(&nn, 4, 1, f) != 1 || fread(&ne, 4, 1, f) != 1) return 1;
+		std::vector<float> np(nn * 3);
+		for (uint32_t i = 0; i < nn; i++) { unsigned char area; if (fread(&np[i * 3], 4, 3, f) != 3 || fread(&area, 1, 1, f) != 1) return 1; }
+		struct E { int32_t a, b; float climb, at[2]; int lost; };
+		std::vector<E> es(ne);
+		for (uint32_t i = 0; i < ne; i++) { unsigned char fl; if (fread(&es[i].a, 4, 2, f) != 2 || fread(&fl, 1, 1, f) != 1) return 1; }
+		fclose(f);
+		// tile by tile, so a thread's few loaded tiles serve many edges
+		std::vector<uint32_t> order(ne);
+		std::vector<int> key(ne);
+		for (uint32_t i = 0; i < ne; i++) { order[i] = i; int c, r; tileOf(np[es[i].a * 3 + 1], np[es[i].a * 3], c, r); key[i] = c * 64 + r; }
+		std::stable_sort(order.begin(), order.end(), [&](uint32_t x, uint32_t y) { return key[x] < key[y]; });
+		std::atomic<uint32_t> next{ 0 };
+		auto worker = [&]() {
+			GeoCache gc{ argv[3] };
+			for (;;) {
+				uint32_t from = next.fetch_add(256);
+				if (from >= ne) break;
+				for (uint32_t oi = from; oi < std::min(ne, from + 256); oi++) {
+					E& e = es[order[oi]];
+					// recast: x = world Y, y = world Z, z = world X
+					float ax = np[e.a * 3 + 1], az = np[e.a * 3], ay = np[e.a * 3 + 2], bx = np[e.b * 3 + 1], bz = np[e.b * 3], by = np[e.b * 3 + 2];
+					e.climb = gc.steepClimb3(ax, az, ay, bx, bz, by, 0.5f, e.at);
+					e.lost = e.climb < 0;
+				}
+			}
+		};
+		std::vector<std::thread> pool;
+		for (int i = 0; i < std::max(1, threads); i++) pool.emplace_back(worker);
+		for (auto& t : pool) t.join();
+		size_t lost = 0, c05 = 0, c125 = 0, c25 = 0;
+		std::vector<uint32_t> bad;
+		for (uint32_t i = 0; i < ne; i++) {
+			const E& e = es[i];
+			if (e.lost) { lost++; continue; }
+			if (e.climb > 0.5f) c05++;
+			if (e.climb > 1.25f) { c125++; bad.push_back(i); }
+			if (e.climb > 2.5f) c25++;
+		}
+		printf("steep: %u edges; the ground under %zu was lost or ended on another level; of the rest, %zu climb more than 0.5 yd of ground over %.0f degrees in one go, %zu more than 1.25 yd, %zu more than 2.5 yd\n",
+			ne, lost, c05, MAX_SLOPE, c125, c25);
+		if (argc > 5) {
+			std::sort(bad.begin(), bad.end(), [&](uint32_t x, uint32_t y) { return es[x].climb > es[y].climb; });
+			FILE* out = fopen(argv[5], "w");
+			for (uint32_t i : bad) {
+				const E& e = es[i];
+				fprintf(out, "%.2f\t%.1f\t%.1f\t%.1f\t%.1f\t%.1f\t%.1f\t%.1f\t%.1f\n", e.climb, np[e.a * 3 + 1], np[e.a * 3], np[e.a * 3 + 2],
+					np[e.b * 3 + 1], np[e.b * 3], np[e.b * 3 + 2], e.at[0], e.at[1]);
+			}
+			fclose(out);
+		}
+		return 0;
+	}
 	if (cmd == "heights") {
 		Builder b;
 		b.nav = loadNavMesh(argv[2]);
@@ -2173,6 +2676,7 @@ int main(int argc, char** argv) {
 		b.labelComponents();
 		b.sampleCells();
 		if (argc > 5) b.addPois(argv[5]);
+		if (argc > 6) { b.geo = std::make_unique<GeoStore>(); b.geo->dir = argv[6]; }
 		b.connect();
 		b.longRuns();
 		b.simplify();

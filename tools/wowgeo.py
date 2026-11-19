@@ -5,7 +5,6 @@ Per-triangle area: 0 = obstacle / unwalkable, 1 = solid ground (walkable if not 
 """
 import math
 import struct
-from functools import lru_cache
 
 import numpy as np
 
@@ -20,6 +19,9 @@ AREA_NULL, AREA_GROUND, AREA_SWIM = 0, 1, 2
 SWIM_DEPTH = 1.4           # yards of water before the player swims instead of walking
 HAZARD_WORDS = ("magma", "lava", "slime", "fel", "tar pit", "acid", "poison")
 HAZARD_TYPES = set()       # LiquidType ids to avoid; filled by load_hazard_types()
+WMO_LIQUID_UNIT = TILE / 128.0  # a WMO liquid tile (MLIQ), 4.17 yards
+LIQUID_BED_DEPTH = 40.0    # yards under a WMO liquid's surface its bed is looked for
+BED_LAYER = 3.0            # yards above a tile's deepest-reaching bed piece that still count as the bed (a slope)
 
 
 def load_hazard_types(casc):
@@ -115,6 +117,7 @@ class ModelCache:
         cm = chunk_map(data)
         off, _ = cm["MOHD"]
         n_groups = struct.unpack_from("<I", data, off + 4)[0]
+        root_flags = struct.unpack_from("<H", data, off + 60)[0]
         group_ids = []
         if "GFID" in cm:
             o, s = cm["GFID"]
@@ -140,8 +143,8 @@ class ModelCache:
             for i in range(s // 40):
                 name_flags, px, py, pz, qx, qy, qz, qw, sc = struct.unpack_from("<I3f4ff", data, o + i * 40)
                 modd.append((name_flags & 0xFFFFFF, (px, py, pz), (qx, qy, qz, qw), sc))
-        # collision of all groups merged into one mesh (model space)
-        verts, tris, indoor = [], [], []
+        # collision of all groups merged into one mesh (model space), and the groups' liquids
+        verts, tris, indoor, liquids = [], [], [], []
         base = 0
         for gi, gid in enumerate(group_ids):
             if not gid:
@@ -150,7 +153,9 @@ class ModelCache:
             if not g:
                 self.missing.add(gid)
                 continue
-            gv, gt = self._parse_group(g)
+            gv, gt, liq = self._parse_group(g, root_flags)
+            if liq is not None:
+                liquids.append(liq)
             if gv is None or len(gt) == 0:
                 continue
             gflags = group_flags[gi] if gi < len(group_flags) else 0
@@ -160,18 +165,26 @@ class ModelCache:
             base += len(gv)
         mesh = None
         if verts:
-            mesh = (np.concatenate(verts), np.concatenate(tris), np.concatenate(indoor))
-        return {"mesh": mesh, "sets": sets, "modi": modi, "modd": modd}
+            v, t, ind = np.concatenate(verts), np.concatenate(tris), np.concatenate(indoor)
+            mesh = wmo_liquids(v, t, ind, liquids)
+        return {"mesh": mesh, "sets": sets, "modi": modi, "modd": modd, "liquids": [lq[3] for lq in liquids]}
 
     @staticmethod
-    def _parse_group(g):
+    def _parse_group(g, root_flags=0):
+        """(verts, kept triangles, liquid or None) of a WMO group file; the liquid is (corner, heights (ny+1, nx+1),
+        exists (ny, nx), LiquidType id) in model space."""
         cm = chunk_map(g)
         if "MOGP" not in cm:
-            return None, None
+            return None, None, None
         off, size = cm["MOGP"]
+        mogp_flags = struct.unpack_from("<I", g, off + 8)[0]
+        group_liquid = struct.unpack_from("<I", g, off + 0x34)[0]
         sub = chunk_map(g, off + 0x44, off + size)
+        liquid = None
+        if "MLIQ" in sub:
+            liquid = _mliq(g, sub["MLIQ"][0], root_flags, mogp_flags, group_liquid)
         if "MOVT" not in sub:
-            return None, None
+            return None, None, liquid
         o, s = sub["MOVT"]
         v = np.frombuffer(g, "<f4", s // 4, o).reshape(-1, 3).astype(np.float64)
         if "MOVI" in sub:
@@ -181,7 +194,7 @@ class ModelCache:
             o, s = sub["MOVX"]
             idx = np.frombuffer(g, "<u4", s // 4, o).astype(np.int32)
         else:
-            return None, None
+            return None, None, liquid
         idx = idx[: len(idx) // 3 * 3].reshape(-1, 3)
         if "MOPY" in sub:
             o, s = sub["MOPY"]
@@ -199,7 +212,151 @@ class ModelCache:
         render = ((flags & 0x20) != 0) & ((flags & 0x04) == 0)
         collide = ((flags & 0x08) != 0) | render
         keep = collide & (idx.max(axis=1) < len(v))
-        return v, idx[keep]
+        return v, idx[keep], liquid
+
+
+# ------------------------------------------------------------------------------------ WMO liquids
+def _wmo_liquid_type(t, mogp_flags):
+    """A basic liquid number (1 water, 2 ocean, 3 magma, 4 slime, repeating) -> its WMO LiquidType id; others as
+    they are (TrinityCore's vmap extractor, GetLiquidTypeId)."""
+    if 0 < t < 21:
+        k = (t - 1) & 3
+        return (14 if mogp_flags & 0x80000 else 13) if k == 0 else (14, 19, 20)[k - 1]
+    return t
+
+
+def _mliq(g, o, root_flags, mogp_flags, group_liquid):
+    """A group's MLIQ: (corner, heights, exists, LiquidType id) in model space, or None without a liquid tile."""
+    nvx, nvy, nx, ny = struct.unpack_from("<4I", g, o)
+    corner = struct.unpack_from("<3f", g, o + 16)
+    if nx == 0 or ny == 0 or nvx != nx + 1 or nvy != ny + 1:
+        return None
+    vo = o + 30
+    # 8 bytes a vertex (water: flow bytes, magma: texture coordinates), the height last
+    heights = np.frombuffer(g, "<f4", nvx * nvy * 2, vo).reshape(nvy, nvx, 2)[:, :, 1].astype(np.float64)
+    tiles = np.frombuffer(g, np.uint8, nx * ny, vo + 8 * nvx * nvy).reshape(ny, nx)
+    exists = (tiles & 0x0F) != 0x0F
+    if not exists.any():
+        return None
+    # the liquid's type (wowdev wiki, MOGP groupLiquid; TrinityCore's vmap extractor): a LiquidType id when the root
+    # says so, else a basic number one less; without one, the first liquid tile's own basic number
+    if root_flags & 4:
+        ltype = group_liquid
+    elif group_liquid:
+        ltype = 0 if group_liquid == 15 else group_liquid + 1
+    else:
+        ltype = 0
+    if not ltype:
+        ltype = int(tiles[exists][0] & 0x0F) + 1
+    return np.array(corner, np.float64), heights, exists, _wmo_liquid_type(ltype, mogp_flags)
+
+
+def _split(V, T, mask, edge):
+    """Triangles T[mask] cut in four at their edges' midpoints until no edge is longer than `edge` yards.
+    Returns (V, T, origin): the new vertex list, the triangles, each one's index in the original T."""
+    origin = np.arange(len(T))
+    keep_T, keep_o = [T[~mask]], [origin[~mask]]
+    todo, todo_o = T[mask], origin[mask]
+    allV, nv = V, len(V)
+    for _ in range(12):
+        if len(todo) == 0:
+            break
+        a, b, c = allV[todo[:, 0]], allV[todo[:, 1]], allV[todo[:, 2]]
+        longest = np.max([np.linalg.norm(b - a, axis=1), np.linalg.norm(c - b, axis=1), np.linalg.norm(a - c, axis=1)], axis=0)
+        small = longest <= edge
+        keep_T.append(todo[small]); keep_o.append(todo_o[small])
+        big, big_o = todo[~small], todo_o[~small]
+        if len(big) == 0:
+            break
+        a, b, c = allV[big[:, 0]], allV[big[:, 1]], allV[big[:, 2]]
+        m = len(big)
+        mab, mbc, mca = np.arange(m) + nv, np.arange(m) + nv + m, np.arange(m) + nv + 2 * m
+        allV = np.concatenate([allV, (a + b) / 2, (b + c) / 2, (c + a) / 2])
+        nv += 3 * m
+        i0, i1, i2 = big[:, 0], big[:, 1], big[:, 2]
+        todo = np.concatenate([np.stack([i0, mab, mca], 1), np.stack([mab, i1, mbc], 1), np.stack([mca, mbc, i2], 1),
+                               np.stack([mab, mbc, mca], 1)])
+        todo_o = np.tile(big_o, 4)
+    keep_T.append(todo); keep_o.append(todo_o)
+    return allV, np.concatenate(keep_T), np.concatenate(keep_o)
+
+
+def wmo_liquids(V, T, indoor, liquids):
+    """A WMO's merged collision mesh with its liquids (model space): (verts, tris, indoor, area).
+
+    As terrain liquid does: the bed under a harmful liquid (magma, slime, ...) and under water deeper than SWIM_DEPTH
+    is no ground (AREA_NULL), and the liquid's surface is added, AREA_NULL for a harmful one, AREA_SWIM for deep water.
+    The bed of a liquid tile is the first surface under it (within LIQUID_BED_DEPTH, the pieces within BED_LAYER of the
+    deepest-reaching one): a room further down stays. Triangles near a liquid are cut to its tile size first, so a big
+    floor triangle only loses the part under it."""
+    area = np.full(len(T), AREA_GROUND, np.uint8)
+    if not liquids:
+        return V, T, indoor, area
+    U = WMO_LIQUID_UNIT
+    # the triangles near a liquid, cut to tile size
+    a, b, c = V[T[:, 0]], V[T[:, 1]], V[T[:, 2]]
+    n = np.cross(b - a, c - a)
+    ln = np.linalg.norm(n, axis=1)
+    flat = (ln > 1e-9) & (np.abs(n[:, 2]) >= 0.2 * np.maximum(ln, 1e-9))
+    lo, hi = np.minimum(np.minimum(a, b), c), np.maximum(np.maximum(a, b), c)
+    near = np.zeros(len(T), bool)
+    for corner, h, ex, _ in liquids:
+        ny, nx = ex.shape
+        x0, y0 = corner[0], corner[1]
+        near |= flat & (hi[:, 0] >= x0) & (lo[:, 0] <= x0 + nx * U) & (hi[:, 1] >= y0) & (lo[:, 1] <= y0 + ny * U) \
+            & (lo[:, 2] <= h.max() + 0.5) & (hi[:, 2] >= h.min() - LIQUID_BED_DEPTH)
+    if near.any():
+        V, T, origin = _split(V, T, near, U)
+        indoor, area = indoor[origin], area[origin]
+    a, b, c = V[T[:, 0]], V[T[:, 1]], V[T[:, 2]]
+    n = np.cross(b - a, c - a)
+    ln = np.linalg.norm(n, axis=1)
+    flat = (ln > 1e-9) & (np.abs(n[:, 2]) >= 0.2 * np.maximum(ln, 1e-9))
+    cen = (a + b + c) / 3
+    sv, st = [], []
+    nv = len(V)
+    for corner, h, ex, ltype in liquids:
+        ny, nx = ex.shape
+        hazard = ltype in HAZARD_TYPES
+        surf = (h[:-1, :-1] + h[:-1, 1:] + h[1:, :-1] + h[1:, 1:]) / 4
+        i = np.floor((cen[:, 0] - corner[0]) / U).astype(np.int64)
+        j = np.floor((cen[:, 1] - corner[1]) / U).astype(np.int64)
+        inside = flat & (i >= 0) & (i < nx) & (j >= 0) & (j < ny)
+        inside[inside] &= ex[j[inside], i[inside]]
+        k = np.nonzero(inside)[0]
+        depth = surf[j[k], i[k]] - cen[k, 2]
+        sel = (depth > -0.5) & (depth < LIQUID_BED_DEPTH)
+        k, depth = k[sel], depth[sel]
+        tile = j[k] * nx + i[k]
+        # per tile: the bed's top (the shallowest piece under the surface), and the pieces within BED_LAYER of it
+        top = np.full(nx * ny, np.inf)
+        np.minimum.at(top, tile, depth)
+        bed = depth <= top[tile] + BED_LAYER
+        if hazard:
+            area[k[bed]] = AREA_NULL
+        else:
+            deep = bed & (top[tile] > SWIM_DEPTH)
+            area[k[deep]] = AREA_NULL
+        # the surface: every tile of a harmful liquid, the deep tiles of water (no bed within reach is deep)
+        top = top.reshape(ny, nx)
+        cells = ex if hazard else ex & (top > SWIM_DEPTH)
+        r, cc = np.nonzero(cells)
+        if len(r) == 0:
+            continue
+        gi, gj = np.meshgrid(np.arange(nx + 1), np.arange(ny + 1))
+        lverts = np.stack([corner[0] + gi * U, corner[1] + gj * U, h], -1).reshape(-1, 3)
+        w = nx + 1
+        q00, q01, q10, q11 = r * w + cc, r * w + cc + 1, (r + 1) * w + cc, (r + 1) * w + cc + 1
+        quads = np.stack([np.stack([q00, q10, q01], 1), np.stack([q01, q10, q11], 1)], 1).reshape(-1, 3)
+        sv.append(lverts)
+        st.append((quads + nv, AREA_NULL if hazard else AREA_SWIM))
+        nv += len(lverts)
+    if sv:
+        V = np.concatenate([V] + sv)
+        T = np.concatenate([T] + [q for q, _ in st])
+        area = np.concatenate([area] + [np.full(len(q), ar, np.uint8) for q, ar in st])
+        indoor = np.concatenate([indoor] + [np.zeros(len(q), np.uint8) for q, _ in st])
+    return V, T, indoor, area
 
 
 # --------------------------------------------------------------------------------------- terrain
@@ -373,11 +530,11 @@ def object_meshes(models, m2s, wmos):
     base = 0
     key = 0
 
-    def add(v, t, indoor=None):
+    def add(v, t, indoor=None, area=None):
         nonlocal base
         V.append(v)
         T.append(t + base)
-        A.append(np.full(len(t), AREA_GROUND, np.uint8))
+        A.append(area if area is not None else np.full(len(t), AREA_GROUND, np.uint8))
         INDOOR.append(indoor if indoor is not None else np.zeros(len(t), np.uint8))
         KEY.append(np.full(len(t), key, np.int64))
         base += len(v)
@@ -399,8 +556,8 @@ def object_meshes(models, m2s, wmos):
         M = placement_matrix(p["rot"], p["scale"])
         P = placement_pos(p["pos"])
         if w["mesh"] is not None:
-            v, t, ind = w["mesh"]
-            add(v @ M.T + P, t, ind)
+            v, t, ind, ar = w["mesh"]
+            add(v @ M.T + P, t, ind, ar)
         # doodads of the default set and the placement's set
         set_ids = {0, p["set"]}
         for si in set_ids:

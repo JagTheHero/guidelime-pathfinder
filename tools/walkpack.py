@@ -1,5 +1,6 @@
-"""Pack navbuild's walk grid (.hgt3: ground points every 2 yards, every walkable layer with where it ends, and the
-steep ground beside it) for the addon.
+"""Pack navbuild's walk grid (.hgt5: ground points every 2 yards, every walkable layer with where it ends, its
+tags (indoors, deep water) and how far the add-on's blend of the grid is from the real surface, and the steep ground
+beside it) for the addon.
 
 The format is documented in Graph.lua (wcells, walk, scells, steep). An 8-yard block whose points are all
 single-layer ground within TOL of the bilinear blend of its four corner points, with no edge, keeps only its
@@ -26,10 +27,13 @@ NO_EDGE = 0xFFF  # a layer's edges: 3 bits per direction (+x, -x, +y, -y from th
 
 
 def read_grid(path):
-    """{key: (counts[1024], heights[] float32, edges[] uint16 or None, steep counts[1024], steep heights[])} with
-    key = cx + cy * 1024, from an .hgt3 (or an older .hgt2: no edges, no steep ground)."""
+    """{key: (counts[1024], heights[] float32, edges[] uint16 or None, steep counts[1024], steep heights[], tags[]
+    uint8 or None, dot errors[] uint8 or None)} with key = cx + cy * 1024, from an .hgt5 (or an older .hgt4: no dot
+    errors; .hgt3: no tags; .hgt2: no edges, no steep ground)."""
     d = open(path, "rb").read()
-    v3 = d[:4] == b"HGT3"
+    v5 = d[:4] == b"HGT5"
+    v4 = v5 or d[:4] == b"HGT4"
+    v3 = v4 or d[:4] == b"HGT3"
     assert v3 or d[:4] == b"HGT2"
     (nc,) = struct.unpack_from("<I", d, 4)
     p, out = 8, {}
@@ -42,16 +46,22 @@ def read_grid(path):
         k = int(n.sum())
         h = np.frombuffer(d, "<f4", k, p)
         p += 4 * k
-        e, sn, sh = None, none, np.zeros(0, np.float32)
+        e, sn, sh, tg, de = None, none, np.zeros(0, np.float32), None, None
         if v3:
             e = np.frombuffer(d, "<u2", k, p)
             p += 2 * k
+            if v4:
+                tg = np.frombuffer(d, np.uint8, k, p)
+                p += k
+            if v5:
+                de = np.frombuffer(d, np.uint8, k, p)
+                p += k
             sn = np.frombuffer(d, np.uint8, PER * PER, p)
             p += PER * PER
             ks = int(sn.sum())
             sh = np.frombuffer(d, "<f4", ks, p)
             p += 4 * ks
-        out[cx + cy * 1024] = (n, h, e, sn, sh)
+        out[cx + cy * 1024] = (n, h, e, sn, sh, tg, de)
     return out
 
 
@@ -74,9 +84,11 @@ def b64(v, width):
     return "".join(ALPHA[(v >> (6 * (width - 1 - k))) & 63] for k in range(width))
 
 
-def pack_walk(cells, keep_keys, edges=None):
+def pack_walk(cells, keep_keys, edges=None, devs=None):
     """Returns (index string, data string, cell count, refined share) for the cells in keep_keys of cells ({key:
-    (counts, heights)}), with each layer's edges ({key: edges[]}) if given."""
+    (counts, heights)}), with each layer's edges ({key: edges[]}) if given. devs, a dict, is filled with {key: yards
+    each point's height as the add-on decodes it is off its true one (PER x PER): a smooth block's points are the
+    blend of its corners}."""
     firsts = {}
 
     def fl(key):
@@ -122,6 +134,16 @@ def pack_walk(cells, keep_keys, edges=None):
                     refine[bj, bi] = np.abs(blend - pts).max() > TOL
         blocks += NB * NB
         refined_blocks += int(refine.sum())
+        if devs is not None:
+            dev = np.zeros((PER, PER))
+            for bj in range(NB):
+                for bi in range(NB):
+                    j0, i0 = bj * BS, bi * BS
+                    if not refine[bj, bi] and (NE[j0:j0 + BS, i0:i0 + BS] != 0).any():
+                        c = ZE[[j0, j0, j0 + BS, j0 + BS], [i0, i0 + BS, i0, i0 + BS]]
+                        blend = c[0] * (1 - fx) * (1 - fy) + c[1] * fx * (1 - fy) + c[2] * (1 - fx) * fy + c[3] * fx * fy
+                        dev[j0:j0 + BS, i0:i0 + BS] = np.abs(blend - ZE[j0:j0 + BS, i0:i0 + BS])
+            devs[key] = dev
 
         n, h = cells[key]
         start = np.concatenate([[0], np.cumsum(n.astype(np.int64))[:-1]])
@@ -214,3 +236,61 @@ def pack_walk(cells, keep_keys, edges=None):
         data.append(block)
         offset += len(block)
     return "".join(index), "".join(data), len(index), refined_blocks / max(1, blocks)
+
+
+TAG_BITS = 5  # (the data's `tb`: 4 in files packed before the road tag, 3 and no `tb` before the open-ground tag)
+RUN = 1 << (12 - TAG_BITS)
+
+
+def pack_tags(cells, keep_keys):
+    """Returns (index string, data string, cell count) for the layer tags of the cells in keep_keys of cells ({key:
+    tags[] uint8, one per layer in the grid's order: by point, lowest layer first}); 1 indoors, 2 deep water's
+    surface, 4 ground dots may be drawn in the grid square from the layer's point towards +x, +y (drawable()), 8
+    that square is open ground (navbuild clear: all of it on the navmesh), 16 it is road (pack.py road_tags). Per cell
+    with any tag: the number of runs (2 chars; from 4095 on "//" and then the number in 3 chars: a cell of many floors
+    over water inside a building), then per run of layers with the same tag 2 chars: the tag (TAG_BITS bits), the
+    run's length - 1 (the other 12 - TAG_BITS). Layers after the last run have no tag."""
+    index, data, offset = [], [], 0
+    for key in sorted(k for k in keep_keys if k in cells):
+        tg = np.asarray(cells[key])
+        if not tg.any():
+            continue
+        change = np.flatnonzero(np.diff(tg)) + 1
+        runs = []
+        for a, b in zip(np.concatenate([[0], change]), np.concatenate([change, [len(tg)]])):
+            t, left = int(tg[a]), int(b - a)
+            while left > 0:
+                runs.append((t, min(left, RUN)))
+                left -= RUN
+        while runs[-1][0] == 0:
+            runs.pop()
+        head = b64(len(runs), 2) if len(runs) < 4095 else "//" + b64(len(runs), 3)
+        block = head + "".join(ALPHA[t * (RUN >> 6) + ((n - 1) >> 6)] + ALPHA[(n - 1) & 63] for t, n in runs)
+        index.append(b64(key, 4) + b64(offset, 5))
+        data.append(block)
+        offset += len(block)
+    return "".join(index), "".join(data), len(index)
+
+
+DRAW_TOL = 0.45  # yards the add-on's ground in a grid square may be off the real surface for dots to be drawn in it
+TAG_DRAW, TAG_OPEN, TAG_ROAD = 4, 8, 16
+
+
+def drawable(cells, devs):
+    """{key: per-layer bool}: the grid squares ground dots may be drawn in. cells: {key: (counts, dot errors[] uint8 in
+    sixteenths of a yard against the grid's true heights, 255 never)}; devs: pack_walk's. A square is drawable when
+    navbuild's error plus the most its four corners' decoded heights are off is within DRAW_TOL."""
+    out = {}
+    zero = np.zeros((PER, PER))
+    for key, (n, de) in cells.items():
+        if key not in devs:
+            continue
+        d = np.zeros((PER + 1, PER + 1))
+        d[:PER, :PER] = devs[key]
+        d[:PER, PER] = devs.get(key + 1, zero)[:, 0]
+        d[PER, :PER] = devs.get(key + 1024, zero)[0, :]
+        d[PER, PER] = devs.get(key + 1025, zero)[0, 0]
+        corner = np.maximum(np.maximum(d[:PER, :PER], d[:PER, 1:]), np.maximum(d[1:, :PER], d[1:, 1:])).reshape(-1)
+        owner = np.repeat(np.arange(PER * PER), n.astype(np.int64))
+        out[key] = (de != 255) & (de / 16.0 + corner[owner] <= DRAW_TOL)
+    return out

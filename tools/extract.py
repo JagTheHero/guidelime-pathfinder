@@ -17,7 +17,7 @@ from casc import Casc
 from chunks import chunk_map
 import wowgeo
 
-MAPS = {"Azeroth": 775971, "Kalimdor": 782779}
+MAPS = {"Azeroth": 775971, "Kalimdor": 782779, "Zephras": 7198644}  # WDT file ids; Zephras Isle is map 2991
 OUT = os.path.join(os.path.dirname(__file__), "..", "data", "geo")
 AREA_INDOOR = 3
 
@@ -59,7 +59,8 @@ def work(job):
         base = len(v)
     if obj is not None:
         v, t, a, indoor, key = obj
-        a = np.where(indoor == 1, AREA_INDOOR, a).astype(np.uint8)
+        # (indoor ground only: a building's liquid and the bed under it keep their areas)
+        a = np.where((indoor == 1) & (a == wowgeo.AREA_GROUND), AREA_INDOOR, a).astype(np.uint8)
         V.append(v); T.append(t + base); A.append(a); K.append(key)
     if not V:
         return mapname, col, row, "empty", liquid_types

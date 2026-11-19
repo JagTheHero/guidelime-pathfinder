@@ -1,6 +1,7 @@
 """Where quest givers, quest objects and town services stand, from the installed QuestieDB, for navbuild graph.
 
-usage: pois.py <out_dir>    writes <out_dir>/Azeroth.pois and Kalimdor.pois: "worldX worldY [worldZ]" per line
+usage: pois.py <out_dir> [map names]    writes <out_dir>/<map>.pois (default: Azeroth, Kalimdor and Zephras):
+                                        "worldX worldY [worldZ]" per line
 
 Routes end at the graph node nearest the target, so navbuild puts nodes where a player can stand to talk to these
 (within 5 yards: in front of a banker's counter): within reach of their height when known (a pier's deck, an
@@ -25,7 +26,7 @@ QUESTIE = os.path.join(WOW_DIR, "_forever_/Interface/AddOns/QuestieDB")
 TOC = QUESTIE + "/QuestieDB_Forever.toc"
 AREA2UI = QUESTIE + "/support/Forever/Zones/areaIdToUiMapId.lua"
 UIMAPASSIGNMENT = 1957219
-CONTINENTS = {0: "Azeroth", 1: "Kalimdor"}
+CONTINENTS = {0: "Azeroth", 1: "Kalimdor", 2991: "Zephras"}
 MAX_SPAWNS = 30  # an NPC with more spawns than this is a wandering mob that happens to give a quest
 MATCH = 10  # yards between Questie's spot and a CMaNGOS spawn of the same NPC or object that count as one
 
@@ -159,6 +160,8 @@ def main():
                     pts[mapid].setdefault((round(wx, 1), round(wy, 1)), None)
     print("spots with a CMaNGOS height: %d of %d" % (matched, total))
     for mapid, name in CONTINENTS.items():
+        if sys.argv[2:] and name not in sys.argv[2:]:
+            continue
         path = os.path.join(out_dir, name + ".pois")
         with open(path, "w") as f:
             for (wx, wy), wz in sorted(pts[mapid].items()):

@@ -3,6 +3,7 @@
 local print = function(...) io.write(table.concat({...}, " "), "\n") end
 package.path = arg[0]:gsub("[^/]+$", "") .. "?.lua;" .. package.path
 local M = require("mock_wow")
+M.only = { Nav = true } -- navigation alone: Init.lua and Nav/
 local ns = M.LoadAddon(arg[1], "Guidelime_Pathfinder")
 local fails = 0
 local function check(cond, msg)

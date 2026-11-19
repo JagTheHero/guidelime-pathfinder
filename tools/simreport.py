@@ -1,8 +1,17 @@
-"""Summarise navbuild simtruth output: how far the addon's player height and ground dots are from the true ground.
+"""Summarise tools/simdots.lua and navbuild simtruth output: the navigation accuracy benchmark.
 
-usage: simreport.py <sim.tsv> <truth.tsv> [worst N] [walk grid .hgt2, to say why dots are off]
-The error that shows on screen is a dot's height error relative to the player's (the camera is solved from the
-player's height), so both are reported: absolute and relative to the player.
+usage: simreport.py <sim.tsv> <truth.tsv> [worst N] [walk grid .hgt3/.hgt4/.hgt5, to say why dots are off]
+       simreport.py --bench <sim.tsv> <truth.tsv> [...]   only the benchmark block
+What counts as accurate (the benchmark block):
+  floor     the tracked height is within WRONG_FLOOR yards of the true one; "sure and wrong" is the share of steps
+            where it is not while the add-on says it is sure (it then draws dots: this must be near zero)
+  dots      a drawn dot is within DOT_OFF yards of the true surface, relative to the player (the camera is solved
+            from the player's height, so that is the error on screen); under = into the ground, over = floating.
+            "route covered": drawn dots over the dots a fully known route ahead would have.
+            "relative"/"absolute" compare with the surface a walk along the route line is on; "off any surface" with
+            the collision surface nearest the dot (a dot in the ground or in the air, whatever the level)
+  marker    the add-on's beacon: its foot within MARKER_OFF yards of the surface at the route corner it stands for
+            (before the beacon: the game's marker, drawn at the player's own height)
 """
 import sys
 from collections import defaultdict
@@ -10,7 +19,95 @@ from collections import defaultdict
 import numpy as np
 
 
+WRONG_FLOOR, DOT_OFF, MARKER_OFF = 3.0, 0.5, 1.0
+DOT_SPACING, DOT_RANGE = 4, 60
+AFTER = (0, 10, 25, 50, 100, 200)  # yards walked from a cold start
+
+
+def bench(sim, truth):
+    """The benchmark block from the T, M, D lines of the sim file and the truth file."""
+    T, M, drawn, first_b = [], [], defaultdict(int), {}
+    no_marker = 0
+    walk_of, walk = {}, 0
+    for line in open(sim):
+        c = line[0]
+        if c == "T":
+            f = line.split()
+            T.append((int(f[1]), int(f[2]), float(f[3]), float(f[4]), float(f[5]), float(f[6]), int(f[7]), float(f[8]), int(f[9])))
+        elif c == "D":
+            f = line.split(None, 3)
+            drawn[(walk_of.get(int(f[1]), 0), int(f[2]))] += 1
+        elif c == "M":
+            M.append(float(line.split()[5]))
+        elif c == "N":
+            no_marker += 1
+        elif c == "W":
+            walk = int(line.split()[1])
+        elif c == "R":
+            walk_of[int(line.split()[1])] = walk
+        elif c == "B":
+            f = line.split()
+            first_b.setdefault(int(f[1]), int(f[2]))
+    if not T:
+        return
+    T = np.array(T)
+    pz, th, sure = T[:, 3], T[:, 4], T[:, 6] == 1
+    none = np.isnan(pz)
+    wrong = ~none & (np.abs(pz - th) > WRONG_FLOOR)
+    told = T[:, 8] == 1
+
+    def line(name, m):
+        n = int(m.sum())
+        if n:
+            print("  %-34s steps %7d | wrong floor %5.2f%% | sure and wrong %5.2f%% | not sure %5.2f%% | no height %5.2f%%" % (
+                name, n, 100 * wrong[m].mean(), 100 * (wrong & sure)[m].mean(), 100 * (~sure)[m].mean(), 100 * none[m].mean()))
+    print("floor (wrong: over %.0f yd off the true height)" % WRONG_FLOOR)
+    line("all steps", np.ones(len(T), bool))
+    line("after being told the height", told)
+    cold = ~told
+    if cold.any():
+        line("from a cold start, all steps", cold)
+        walked = T[:, 2]
+        for a, b in zip(AFTER, AFTER[1:] + (1e9,)):
+            line("  cold, %3d to %s yd walked" % (a, "%3d" % b if b < 1e9 else "end"), cold & (walked >= a) & (walked < b))
+        firsts = cold & (T[:, 1] == 1)
+        line("  cold, the first step", firsts)
+    expect = np.floor(np.minimum(DOT_RANGE, T[:, 7]) / DOT_SPACING)
+    got = np.array([min(drawn.get((int(w), int(st)), 0), e) for w, st, e in zip(T[:, 0], T[:, 1], expect)])
+    print("dots: route covered %.1f%% (%d of %d dots a fully known route ahead would have)" % (100 * got.sum() / max(1, expect.sum()), got.sum(), expect.sum()))
+    P, rel, ab, off = {}, [], [], []
+    for l in open(truth):
+        f = l.split()
+        if f[0] == "P":
+            P[(int(f[1]), int(f[2]))] = (float(f[6]), float(f[7]))
+        else:
+            k = (int(f[1]), int(f[2]))
+            z, zt = float(f[6]), float(f[7])
+            if k in P and zt == zt and P[k][0] == P[k][0]:
+                ab.append(z - zt)
+                if len(f) > 8 and float(f[8]) == float(f[8]):
+                    off.append(z - float(f[8]))
+                rel.append((z - zt) - (P[k][0] - P[k][1]))
+    rel, ab, off = np.array(rel), np.array(ab), np.array(off)
+    for name, v in (("relative to the player", rel), ("absolute", ab), ("off any surface", off)):
+        if len(v):
+            print("  drawn dots, %-23s n %8d | under by over %.1f yd %5.2f%% | over %5.2f%% | off by over 1 yd %5.2f%% | 3 yd %5.2f%%" % (
+                name, len(v), DOT_OFF, 100 * (v < -DOT_OFF).mean(), 100 * (v > DOT_OFF).mean(), 100 * (np.abs(v) > 1).mean(), 100 * (np.abs(v) > 3).mean()))
+    if M:
+        M = np.array(M)
+        print("marker: n %d | foot under the ground by over %.0f yd %5.2f%% | over it %5.2f%% | median off %.2f yd | none drawn %d looks (%.0f%%)" % (
+            len(M), MARKER_OFF, 100 * (M < -MARKER_OFF).mean(), 100 * (M > MARKER_OFF).mean(), np.median(np.abs(M)),
+            no_marker, 100 * no_marker / max(1, no_marker + len(M))))
+    print()
+
+
 def main():
+    only = sys.argv[1] == "--bench"
+    if only:
+        del sys.argv[1]
+    bench(sys.argv[1], sys.argv[2])
+    if only:
+        return
     names, inst, unsure, dots, blocked = {}, {}, 0, 0, 0
     for line in open(sys.argv[1]):
         if line[0] == "R":

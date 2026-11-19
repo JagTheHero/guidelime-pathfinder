@@ -2,13 +2,26 @@
 ## Title: Guidelime |cff9fff3fPathfinder|r
 ## Notes: Walks you to Guidelime's current step (or the nearest bank, inn or vendor) along real walkable paths, flights and boats: in-world marker, ground dots, map and minimap trail.
 ## Author: Jag
-## Version: 0.7.3
+## Version: 0.8.0
 ## Dependencies: Guidelime, Questie
 ## X-License: GPL-3.0-or-later
 ## SavedVariables: GuidelimePathfinderDB
+## SavedVariablesPerCharacter: GuidelimePathfinderCharDB
 
-Graph.lua
-Core.lua
-Marker.lua
-Trail.lua
-Dots.lua
+Init.lua
+Compat.lua
+Services.lua
+
+Nav\Graph.lua
+Nav\TownsData.lua
+Nav\Towns.lua
+Nav\TransitData.lua
+Nav\Transit.lua
+Nav\Trip.lua
+Nav\Track.lua
+Nav\Nav.lua
+Nav\Marker.lua
+Nav\Trail.lua
+Nav\Dots.lua
+
+Guidelime.lua

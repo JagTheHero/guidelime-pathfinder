@@ -1,4 +1,4 @@
--- Minimal WoW API mock for running Guidelime_Pathfinder outside the game.
+-- Minimal WoW API mock for running Waywise outside the game.
 -- A "true" camera projects the navigation marker so the ground-dot solver can be checked.
 
 local M = { frames = {}, now = 0, prints = {}, events = {} }
@@ -8,7 +8,12 @@ local function noop() end
 
 -- frames ----------------------------------------------------------------------------------------
 local FrameMT = {}
-FrameMT.__index = FrameMT
+-- (a frame method this mock does not have does nothing: other parts' windows load, untested here)
+FrameMT.__index = function(_, k)
+	local v = FrameMT[k]
+	if v ~= nil then return v end
+	if type(k) == "string" and k:find("^%u") then return noop end
+end
 function FrameMT:SetScript(name, fn) self.scripts[name] = fn end
 function FrameMT:GetScript(name) return self.scripts[name] end
 function FrameMT:HookScript(name, fn) local old = self.scripts[name]; self.scripts[name] = function(...) if old then old(...) end fn(...) end end
@@ -49,6 +54,20 @@ WorldFrame = M.NewFrame()
 M.W, M.H = 1920, 1080
 WorldFrame.cx, WorldFrame.cy, WorldFrame.w, WorldFrame.h = M.W / 2, M.H / 2, M.W, M.H
 
+-- secret values -------------------------------------------------------------------------------
+-- WoW: Forever runs the restricted client: in combat some API returns are "secret" values, which may be passed on
+-- but not computed with, compared or indexed (an error). Confirmed from installed add-ons' code: issecretvalue()
+-- exists, and unit GUIDs and tooltip text can be secret. Which of the returns below the game really hides is not
+-- known (assumed worst case): with M.combat set, every one of them is M.SECRET, so a test shows nothing computes
+-- with them. (Lua cannot make == or a truth test on the stand-in an error; arithmetic, comparison, concatenation,
+-- indexing and calling it are.)
+local function secretError() error("attempt to use a secret value", 2) end
+M.SECRET = setmetatable({}, { __add = secretError, __sub = secretError, __mul = secretError, __div = secretError, __mod = secretError,
+	__pow = secretError, __unm = secretError, __lt = secretError, __le = secretError, __concat = secretError, __index = secretError,
+	__newindex = secretError, __call = secretError, __len = secretError })
+function issecretvalue(v) return rawequal(v, M.SECRET) end
+local function hide(v) if M.combat then return M.SECRET end return v end
+
 -- globals ---------------------------------------------------------------------------------------
 function GetTime() return M.now end
 function debugprofilestop() return os.clock() * 1000 end
@@ -70,27 +89,35 @@ end
 function Round(v) return math.floor(v + 0.5) end
 function geterrorhandler() return function(e) error(e, 2) end end
 function hooksecurefunc(t, name, fn) local old = t[name]; t[name] = function(...) local r = { old(...) } fn(...) return unpack(r) end end
-function IsIndoors() return false end
-function IsMounted() return false end
+-- M.indoors, M.swimming, M.falling, M.mounted: what the game says of the player. IsIndoors is confirmed on WoW: Forever
+-- (probe data: true inside a Stormwind building, false in Ironforge's halls); IsSwimming and IsFalling are the
+-- classic API, assumed to behave as ever (true in water too deep to stand in; true while in the air, jumps too).
+function IsIndoors() return hide(M.indoors or false) end
+function IsSwimming() return hide(M.swimming or false) end
+function IsFalling() return hide(M.falling or false) end
+function IsMounted() return hide(M.mounted or false) end
 function IsMouselooking() return M.mouselook end
-function UnitIsGhost() return false end
-function GetPlayerFacing() return M.facing end
-function GetCameraZoom() return M.zoom end
+-- M.ghost: dead and released; M.corpse: where the game shows the corpse on the zone's map ({ x, y }, 0-1)
+function UnitIsGhost() return hide(M.ghost or false) end
+C_DeathInfo = { GetCorpseMapPosition = function() return M.corpse end }
+function GetPlayerFacing() return hide(M.facing) end
+function GetCameraZoom() return hide(M.zoom) end
 SlashCmdList = {}
 date = os.date
 function GetBuildInfo() return "1.60.1", "70790", "Nov 1 2026", 16001 end
 function GetPhysicalScreenSize() return M.W, M.H end
 function GetScreenWidth() return M.W end
 function GetScreenHeight() return M.H end
-function UnitPosition() return M.py, M.px, 0, M.instance end
+function UnitPosition() if M.combat then return M.SECRET, M.SECRET, M.SECRET, M.SECRET end return M.py, M.px, 0, M.instance end
 function UnitRace() return "Human", "Human", 1 end
+function UnitClass() return "Paladin", M.class or "PALADIN", 2 end
 function UnitSex() return 2 end
 function Screenshot() M.screenshots = (M.screenshots or 0) + 1; M.pendingShot = true end
-C_CVar = { GetCVar = function(k) if k == "cameraFov" then return tostring(M.cvarFov) end end }
+C_CVar = { GetCVar = function(k) if k == "cameraFov" then return hide(tostring(M.cvarFov)) end end }
 function UnitFactionGroup() return M.faction or "Alliance" end
-function UnitLevel() return M.level or 60 end
-function UnitOnTaxi() return M.onTaxi end
-function GetUnitSpeed() return 0, M.runSpeed or 7, 0, 4.7 end
+function UnitLevel() return hide(M.level or 60) end
+function UnitOnTaxi() return hide(M.onTaxi or false) end
+function GetUnitSpeed() if M.combat then return M.SECRET, M.SECRET, M.SECRET, M.SECRET end return 0, M.runSpeed or 7, 0, 4.7 end
 -- flight masters: M.taxiNodes[uiMapID] = { { nodeID, name, faction, isUndiscovered }, ... } (WoW: Forever says
 -- isUndiscovered = false for all); while a flight map is open (M.taxiOpen), M.taxiAll = { { nodeID, name, state }, ... }
 -- (Enum.FlightPathState); the taxi map's slots are M.taxiSlots = { name, ... }
@@ -106,7 +133,11 @@ C_TaxiMap = {
 }
 function GetTaxiMapID() return M.taxiMapID end -- WoW: Forever gave none at TAXIMAP_OPENED
 function TaxiNodeGetType(i) return M.taxiTypes and M.taxiTypes[i] or "NONE" end -- the older taxi frame's
-function UnitGUID(unit) return unit == "player" and (M.guid or "Player-1-00000001") or nil end
+-- M.npcGuid: the unit being talked to ("Creature-0-<server>-<instance>-<zone>-<npc id>-<spawn>")
+function UnitGUID(unit)
+	local guid = unit == "player" and (M.guid or "Player-1-00000001") or unit == "npc" and M.npcGuid or nil
+	return guid and hide(guid)
+end
 function NumTaxiNodes() return #(M.taxiSlots or {}) end
 function TaxiNodeName(i) return M.taxiSlots[i] end
 C_Timer = { After = function(_, fn) fn() end }
@@ -137,6 +168,7 @@ function M.TrueProject(x, y, z)
 	local Cx, Cy, Cz = Fx - d * fx, Fy - d * fy, Fz - d * fz
 	local vx, vy, vz = E - Cx, N - Cy, U - Cz
 	local cf = vx * fx + vy * fy + vz * fz
+	M.trueSide = { vx * rx + vy * ry, vx * ux + vy * uy + vz * uz } -- where it is from the camera: to the right, up
 	if cf < 0.3 then return end
 	local f = (M.H / 2) / math.tan(math.rad(M.cvarFov * 0.6) / 2)
 	return M.W / 2 + f * (vx * rx + vy * ry) / cf, M.H / 2 + f * (vx * ux + vy * uy + vz * uz) / cf
@@ -147,7 +179,10 @@ end
 -- parent, C_Map.GetMapInfoAtPosition(parent, ...) finds them)
 M.zone = { id = 1411, left = 2000, top = 2000, w = 4000, h = 4000 }
 local HBD = {}
-function HBD:GetPlayerWorldPosition() return M.px, M.py, M.instance end
+function HBD:GetPlayerWorldPosition() -- (the real one computes with UnitPosition's returns)
+	if M.combat then error("HereBeDragons: arithmetic on a secret value") end
+	return M.px, M.py, M.instance
+end
 function HBD:GetPlayerZone() return M.zone.id end
 function HBD:GetZoneCoordinatesFromWorld(x, y, zone, allow)
 	local z = zone == M.zone.id and M.zone or M.zones and M.zones[zone]
@@ -171,6 +206,10 @@ function LibStub(name) if name == "HereBeDragons-2.0" then return HBD end return
 -- waypoint + navigation -------------------------------------------------------------------------
 M.waypoint, M.superTracking = nil, false
 M.navFrame = M.NewFrame()
+-- the game's picture of the waypoint: a region and a child of its frame
+M.navIcon, M.navText = M.NewFrame(), M.NewFrame()
+function M.navFrame:GetRegions() return M.navIcon end
+function M.navFrame:GetChildren() return M.navText end
 C_Map = {
 	GetBestMapForUnit = function() return M.zone.id end,
 	CanSetUserWaypointOnMap = function() return true end,
@@ -206,7 +245,8 @@ C_Navigation = {
 	GetFrame = function() return M.navFrame end,
 	HasValidScreenPosition = function() return M.navValid end,
 	WasClampedToScreen = function() return M.navClamped end,
-	GetDistance = function() local x, y = M.navX, M.navY; return x and math.sqrt((x - M.px) ^ 2 + (y - M.py) ^ 2) or 0 end,
+	-- the distance over the ground, whatever heights (confirmed: /gpath probe data, raised and lowered waypoints)
+	GetDistance = function() local x, y = M.navX, M.navY; return hide(x and math.sqrt((x - M.px) ^ 2 + (y - M.py) ^ 2) or 0) end,
 }
 -- M.navLag: like the game may, the frame after the waypoint moves still shows (and measures) the last one
 function M.UpdateNav()
@@ -220,9 +260,13 @@ function M.UpdateNav()
 	M.navValid, M.navClamped = false, false
 	if not x or not M.superTracking then return end
 	local sx, sy = M.TrueProject(x, y, M.pz) -- like the game: drawn at the player's height, not the waypoint's
-	if not sx then M.navValid = true; M.navClamped = true; return end
 	M.navValid = true
-	M.navClamped = sx < 0 or sx > M.W or sy < 0 or sy > M.H
+	M.navClamped = not sx or sx < 0 or sx > M.W or sy < 0 or sy > M.H
+	if M.navClamped then -- held at the screen's edge, towards where it is (behind the camera too)
+		local r, u = M.trueSide[1], M.trueSide[2]
+		local k = math.min((M.W / 2) / math.max(1e-6, math.abs(r)), (M.H / 2) / math.max(1e-6, math.abs(u)))
+		sx, sy = M.W / 2 + r * k, M.H / 2 + u * k
+	end
 	M.navFrame.cx, M.navFrame.cy = sx, sy
 end
 
@@ -248,7 +292,14 @@ end
 local addonRoot, loaded = ".", {}
 C_AddOns = C_AddOns or {}
 C_AddOns.GetAddOnMetadata = function(_, field) if field == "Version" then return M.version or "test" end end
+-- M.loadFail[name] = the game's reason ("DISABLED"...): that add-on does not load; M.addonsLoaded[name]: one that
+-- counts as loaded without being here (another author's); M.loadCalls counts the tries
+M.loadFail, M.addonsLoaded, M.loadCalls = {}, {}, 0
+C_AddOns.IsAddOnLoaded = function(name) return loaded[name] or M.addonsLoaded[name] or false end
+function InCombatLockdown() return (M.combat or M.lockdown) and true or false end
 C_AddOns.LoadAddOn = function(name)
+	M.loadCalls = M.loadCalls + 1
+	if M.loadFail[name] then return false, M.loadFail[name] end
 	if loaded[name] then return true end
 	local ok = io.open(addonRoot .. "/" .. name .. "/" .. name .. ".toc")
 	if not ok then return false, "MISSING" end
@@ -257,13 +308,17 @@ C_AddOns.LoadAddOn = function(name)
 	return true
 end
 
+-- M.only: folders of the add-on to load besides its own top-level files (nil: every file the TOC lists). The
+-- navigation tests load { Nav = true }: the other parts have tests and mocks of their own.
 function M.LoadAddon(dir, name)
 	addonRoot, loaded[name] = dir:match("^(.*)/[^/]+$") or ".", true
 	local ns = {}
 	local toc = assert(io.open(dir .. "/" .. name .. ".toc"))
 	for line in toc:lines() do
 		line = line:gsub("\r", "")
-		if line ~= "" and not line:find("^##") then
+		-- (comments skipped; the embedded libraries too: this mock is LibStub, HereBeDragons and its pins)
+		local folder = line:match("^([^\\/]+)[\\/]")
+		if line ~= "" and not line:find("^#") and folder ~= "Libs" and (not folder or not M.only or name ~= "Guidelime_Pathfinder" or M.only[folder]) then
 			local path = dir .. "/" .. line:gsub("\\", "/")
 			local chunk = assert(loadfile(path))
 			chunk(name, ns)

@@ -5,9 +5,10 @@ usage: links.py <out.json>
 Reads the game's TaxiPath and TaxiPathNode tables (flight routes and ship routes, with their full paths) and
 TransportAnimation (lift timings), and puts every dock, landing and portal on walkable ground from the
 navbuild graphs (data/graph/<map>.graph). Coordinates are written in HereBeDragons world space
-(x = world Y, y = world X), per continent (instance 0 Azeroth, 1 Kalimdor):
+(x = world Y, y = world X), per map (instance 0 Azeroth, 1 Kalimdor, 2991 Zephras Isle):
 
-  taxi:    {node id: [x, y, z]}       flight masters (TaxiNodes ids, as C_TaxiMap reports them)
+  taxi:    {node id: [x, y, z]}       flight masters (TaxiNodes ids, as C_TaxiMap reports them), at the client's
+                                     TaxiNodes position (data/client/taxinodes.json) when it has the node
   flights: [[from, to, seconds]]     direct flights
   rides:   [[kind, to name, x, y, z, to instance, x, y, z, ride seconds, wait seconds, faction]]
            kind boat | zeppelin | lift | tram | portal; faction "A", "H" or "" for anyone
@@ -26,15 +27,19 @@ from db2 import WDC5
 from graphio import components, read_graph
 
 TAXIPATH, TAXIPATHNODE, TRANSPORTANIMATION = 1067802, 1000437, 1140686
-MAPS = {0: "Azeroth", 1: "Kalimdor"}
+MAPS = {0: "Azeroth", 1: "Kalimdor", 2991: "Zephras"}
 GRAPH_DIR = os.path.join(os.path.dirname(__file__), "..", "data", "graph")
+TAXINODES = os.path.join(os.path.dirname(__file__), "..", "data", "client", "taxinodes.json")  # tools/clientdata
 FLIGHT_SPEED = 32.0  # yards per second on a flight path
 SHIP_SPEED, SHIP_ACCEL = 30.0, 1.0  # boats and zeppelins: yards per second, and per second squared
 MIN_COMPONENT = 25  # pack.py drops smaller pieces of the graph
 
 # Ship routes that run, by TaxiPath id: kind, faction, and the stops' names in path order. The client also
-# holds routes that may not run on Forever (a stop at Southshore, routes to a map 2991): those are left out.
+# holds routes that may not run on Forever (a stop at Southshore): those are left out.
 # Stormwind's harbour is in this client's map (its docks and lighthouse are placed), so its boat counts.
+# Zephras Isle (map 2991, the Skyborne starting zone) has two airships ("Skycuter" transport maps 3217/3218,
+# 60 s stops), written as zeppelins: to the Alterac Mountains below Dalaran (an Alliance-friendly arcanist, hostile
+# to the Horde, stands at that dock) and to Mulgore. Their sides are a guess from the docks; the client does not say.
 SHIPS = {
     241: ("boat", "", ["Ratchet", "Booty Bay"]),
     285: ("zeppelin", "H", ["Grom'gol", "Orgrimmar"]),
@@ -46,6 +51,8 @@ SHIPS = {
     303: ("boat", "A", ["Feathermoon Stronghold", "the Feralas coast"]),
     11391: ("boat", "", ["Tanaris", ""]),  # to the new zone east of the Burning Steppes; named in game
     11616: ("boat", "A", ["Auberdine", "Stormwind Harbor"]),
+    11398: ("zeppelin", "A", ["Alterac Mountains", "Zephras Isle"]),
+    11457: ("zeppelin", "H", ["Mulgore", "Zephras Isle"]),
 }
 
 # Lifts: (continent, lower landing, upper landing, TransportAnimation id) in world (X, Y, Z). Thunder Bluff's,
@@ -130,6 +137,8 @@ def main():
     paths, nodes = taxi_tables(casc)
     walk = Walkable()
     data = {inst: {"taxi": {}, "flights": [], "rides": []} for inst in MAPS}
+    with open(TAXINODES) as f:
+        taxinodes = {int(k): v for k, v in json.load(f).items()}
 
     # flights: routes between two flight masters on one continent, without the stops and jumps of ship routes
     # (some real flights cost nothing, Rut'theran Village to Auberdine)
@@ -139,15 +148,23 @@ def main():
         if pid in SHIPS or not pts or a == 0 or b == 0 or a == b:
             continue
         cont = pts[0][2]
+        if any(taxinodes.get(n, {}).get("name", "").startswith("Generic") for n in (a, b)):
+            continue  # a path to a point in the air ("Generic, World target"), not between flight masters
         if cont not in MAPS or any(p[2] != cont or p[3] & 3 for p in pts) or math.dist(pts[0][1], pts[-1][1]) < 100:
             continue
         secs = round(path_length(pts, 0, len(pts) - 1) / FLIGHT_SPEED)
         data[cont]["flights"].append([a, b, secs])
         ends[(cont, a)].append(pts[0][1])
         ends[(cont, b)].append(pts[-1][1])
+    moved = 0
     for (cont, node), locs in sorted(ends.items()):
         x, y, z = np.mean(locs, 0)
+        t = taxinodes.get(node)
+        if t and t["spot"][0] == cont and math.hypot(t["spot"][2] - x, t["spot"][1] - y) < 60:
+            moved += 1
+            x, y, z = t["spot"][2], t["spot"][1], t["spot"][3]  # the spot is HBD (x = world Y)
         data[cont]["taxi"][node] = hbd(x, y, z)
+    print(f"flight masters at their TaxiNodes position: {moved} of {len(ends)}")
 
     # boats and zeppelins: stops in path order, each leg's ride time, waiting half a round trip on average
     for pid, (kind, faction, names) in SHIPS.items():

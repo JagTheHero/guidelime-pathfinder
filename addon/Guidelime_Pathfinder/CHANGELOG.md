@@ -1,5 +1,39 @@
 # Guidelime Pathfinder
 
+## 0.8.0 (beta)
+
+The navigation is now the same as in Waywise (by the same author), with everything it learned since 0.7.3. Restart
+the game after updating (new files); your settings and the flight paths you found carry over.
+
+- Off the route: when you cut a corner or wander off the line, the route now leads you back onto the way you were
+  on instead of planning a new one from where you stand, unless a new one is clearly shorter (30 yards and a
+  tenth). The route is also no longer planned again for a guess of your height: it moves to another floor only once
+  the add-on is sure you are on it (see below). If the route still changes a lot for you, please say where (the
+  zone, and whether the step is Guidelime's or one of Forever's own quests through Questie).
+- Floors: the add-on keeps a belief over the floors at your spot (a bridge and the river under it, Ironforge's halls
+  and the mountainside, Booty Bay's decks) and only moves the route, the marker and the dots by a floor it is sure
+  of. `/gpath floor` says which one you are on where it cannot be told. Ground you cannot get to (sealed under a city)
+  never wins, and routes keep to ground players get to.
+- No route up hillsides the game does not let you climb (over 50 degrees), and none under lava, slime or deep water
+  inside buildings and caves (Blackrock Mountain, Undercity, Stormwind's canals).
+- Over open ground the route runs straight to the goal or round what stands on the line, and bends away from mob
+  camps inside a corridor where there is room.
+- Route styles: `/gpath style fastest | balanced | roads`. Balanced (the default) takes the road where it costs
+  little; Roads keeps to them. Roads come from the ground's own textures.
+- Trips: class teleports where they save time, a way round the other side's towns, and when the next boat or
+  zeppelin leaves ("Next boat in 1:20").
+- Dungeon entrances and town services now come with the add-on, with their heights, so a route ends on the right
+  floor (Shadowfang Keep's door had no route before). Questie's town services the add-on has no word for (drink,
+  ammo, bags...) still work with `/gpath go`. A step with several Questie icons keeps heading for the one it
+  picked when Questie redraws its icons or adds one.
+- Zephras Isle has paths too (a third data add-on, Guidelime_Pathfinder_Zephras).
+- Dead, the route walks straight to your corpse (no mob sees a ghost, and a ghost walks on water).
+- Ground dots only on ground the add-on is sure of; a beacon of its own over the next corner (`/gpath beacon`); the
+  path data loads behind the loading screen, in files of at most 20 MB.
+- `/gpath reroute` plans the route again (`/gpath replan` still works). The dot tuning commands (spacing, range,
+  size, height, fov) are listed in `/gpath help` while `/gpath debug` is on.
+- If Waywise is installed too, the add-on says so once: both move the same map pin, so keep one of them on.
+
 ## 0.7.3 (beta)
 
 - Fixed a Lua error ("bad argument #1 ... GetAllTaxiNodes") when you open a flight master's map: the game gave no

@@ -55,8 +55,8 @@ end
 local function drawMap(p)
 	clearMap()
 	mapAt.id = nil
-	if not p or not ns.db.worldmap then return end
-	local instance = ns.player.instance
+	if not p or p.fallback or not ns.db.worldmap then return end -- (a straight line for want of a known way: none)
+	local instance = ns.Nav.at.instance
 	local spacing = math.max(MAP_MIN_SPACING, p.len[p.n] / MAP_MAX_DOTS)
 	local n, nextS = 0, math.ceil(walked(p) / spacing) * spacing
 	mapAt.id, mapAt.nextDot, mapAt.t = p.id, nextS, GetTime()
@@ -77,7 +77,7 @@ end
 function Trail.Refresh()
 	clearMini()
 	lastMini.id = nil
-	drawMap(ns.path)
+	drawMap(ns.Nav.path)
 end
 
 -- Stretch ahead on the minimap; cheap enough to redo a few times a second.
@@ -87,18 +87,18 @@ function Trail.Update(p)
 	if p and mapAt.id == p.id and walked(p) > mapAt.nextDot and now - mapAt.t >= 1 and WorldMapFrame and WorldMapFrame:IsShown() then
 		drawMap(p)
 	end
-	if not p or not ns.db.minimap then
+	if not p or p.fallback or not ns.db.minimap then
 		if shown.mini > 0 then clearMini() end
 		return
 	end
-	local px, py = ns.player.x, ns.player.y
+	local px, py = ns.Nav.at.x, ns.Nav.at.y
 	local moved = (px - lastMini.x) ^ 2 + (py - lastMini.y) ^ 2
 	if lastMini.id == p.id and moved < 9 and now - lastMini.t < 1 then return end
 	lastMini.id, lastMini.x, lastMini.y, lastMini.t = p.id, px, py, now
 	clearMini()
-	local instance = ns.player.instance
+	local instance = ns.Nav.at.instance
 	local n = 0
-	ns.SamplePath(p, MINI_SPACING, MINI_RANGE, function(x, y)
+	ns.Nav.SamplePath(p, MINI_SPACING, MINI_RANGE, function(x, y)
 		n = n + 1
 		HBDPins:AddMinimapIconWorld(miniRef, pin("mini", n), instance, x, y, false)
 	end)

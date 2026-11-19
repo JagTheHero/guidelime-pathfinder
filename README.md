@@ -7,24 +7,27 @@ straight legs where the ground allows and go around mob camps near your level. I
 paths you have found, boats, zeppelins, lifts, the Deeprun Tram and the Teldrassil portal, falls back to
 [Questie](https://www.curseforge.com/wow/addons/questie)'s map icons for Forever's own quests, and
 `/gpath go bank` heads for the nearest bank, inn, vendor or trainer (`/gpath go deadmines`: a dungeon's entrance).
-A map pin you place is a goal too. See
+A map pin you place is a goal too. Since 0.8 the navigation is the same as in Waywise, by the same author (copied here
+by its `tools/backport_pathfinder.py`); this add-on's own part is `Guidelime.lua`: Guidelime's step as the goal. See
 [addon/Guidelime_Pathfinder/CHANGELOG.md](addon/Guidelime_Pathfinder/CHANGELOG.md) for everything it does.
 
-Needs Guidelime and Questie. Paths exist for the Eastern Kingdoms and Kalimdor.
+Needs Guidelime and Questie. Paths exist for the Eastern Kingdoms, Kalimdor and Zephras Isle.
 
 ## Install
 
-Copy the three folders in `addon/` (`Guidelime_Pathfinder` and its two path data add-ons,
-`Guidelime_Pathfinder_Azeroth` and `Guidelime_Pathfinder_Kalimdor`) into `World of Warcraft/_forever_/Interface/AddOns/`,
+Copy the four folders in `addon/` (`Guidelime_Pathfinder` and its three path data add-ons,
+`Guidelime_Pathfinder_Azeroth`, `Guidelime_Pathfinder_Kalimdor` and `Guidelime_Pathfinder_Zephras`) into `World of Warcraft/_forever_/Interface/AddOns/`,
 or run `tools/install.sh` (set the path in it to your install first), then restart the game (a `/reload` is enough
 for later updates that add no files). `/gpath help` lists the
 commands.
 
 ## Layout
 
-- `addon/Guidelime_Pathfinder/`: the add-on. `addon/Guidelime_Pathfinder_Azeroth/Azeroth.lua` and
-  `addon/Guidelime_Pathfinder_Kalimdor/Kalimdor.lua` are its path data (generated, below), each a load-on-demand
-  add-on the main one loads when you are on that continent.
+- `addon/Guidelime_Pathfinder/`: the add-on. `Guidelime.lua` makes Guidelime's step (or Questie's map icons for it)
+  the goal; `Init.lua`, `Compat.lua` and `Nav/` are the navigation (routes, floors, trips, the marker, the dots and
+  the trails); `Services.lua` lists the town services and dungeon entrances (generated). The path data
+  (`addon/Guidelime_Pathfinder_Azeroth`, `_Kalimdor`, `_Zephras`: files `<Map>_1.lua` ... of at most 20 MB each,
+  generated, below) are load-on-demand add-ons the main one loads when you are on that continent or heading there.
 - `tools/`: the data pipeline (Python and C++) and route/navmesh debug renders (`check_*.py`).
 - `tests/`: the add-on run against a mock WoW API, on the real path data.
 - `release/`: the CurseForge page text; `tools/package.sh` makes the upload zip in `dist/`.
@@ -34,10 +37,12 @@ commands.
 Build Lua 5.1 (below), then:
 
 ```sh
-ext/lua51/lua51 tests/test_addon.lua addon/Guidelime_Pathfinder
-ext/lua51/lua51 tests/test_graph.lua addon/Guidelime_Pathfinder
-ext/lua51/lua51 tests/test_ground.lua addon/Guidelime_Pathfinder
+for t in guidelime addon graph ground churn; do ext/lua51/lua51 tests/test_$t.lua addon/Guidelime_Pathfinder; done
 ```
+
+`test_guidelime.lua` is this add-on's own (Guidelime's arrow and window, Questie's icons and services); the others
+are the navigation's, copied from Waywise with it. `test_churn.lua` walks five routes cutting corners and drifting
+off the line and counts how often the route goes another way.
 
 ## Rebuilding the path data
 
@@ -73,29 +78,34 @@ too steep to walk), packed into the Lua data files. You need Linux, a WoW: Forev
    ```
 
 3. Set `WOW_DIR` in `tools/casc.py` to your World of Warcraft folder, then run the pipeline from the repo root
-   (Azeroth is instance 0, Kalimdor 1):
+   (`Azeroth` is instance 0, `Kalimdor` 1, `Zephras` 2991):
 
    ```sh
    python3 tools/extract.py 8                       # collision geometry -> data/geo (8 workers)
    tools/build_tiles.sh 12                          # navmesh tiles -> data/nav
-   mkdir -p data/graph
+   mkdir -p data/graph build/wg5
    python3 tools/pois.py data/graph                 # where quest givers, quest objects and services stand
    python3 tools/mobs.py data/graph                 # hostile mobs: levels, aggro ranges, patrols
-   for m in Azeroth Kalimdor; do
-     build/navbuild graph data/nav/$m data/graph/$m.graph 12 data/graph/$m.pois
-     build/navbuild walkgrid data/nav/$m data/graph/$m.hgt3 12 data/geo/$m
-   done
+   python3 tools/roads.py data/graph 8              # the road layer, from the ground's textures
    python3 tools/links.py data/graph/links.json     # flight paths, boats, zeppelins, lifts, tram, portal
-   python3 tools/pack.py data/graph/Azeroth.graph 0 Azeroth addon/Guidelime_Pathfinder_Azeroth/Azeroth.lua \
-     --walk data/graph/Azeroth.hgt3 --links data/graph/links.json --mobs data/graph/Azeroth.mobs
-   python3 tools/pack.py data/graph/Kalimdor.graph 1 Kalimdor addon/Guidelime_Pathfinder_Kalimdor/Kalimdor.lua \
-     --walk data/graph/Kalimdor.hgt3 --links data/graph/links.json --mobs data/graph/Kalimdor.mobs
+   for m in Azeroth Kalimdor Zephras; do
+     build/navbuild walkgrid data/nav/$m build/wg5/$m.raw.hgt5 12 data/geo/$m
+     build/navbuild clear data/nav/$m build/wg5/$m.raw.hgt5 build/wg5/$m.hgt5 12
+     build/navbuild graph data/nav/$m data/graph/$m.graph 12 data/graph/$m.pois data/geo/$m
+   done
+   python3 tools/pack.py data/graph/Azeroth.graph 0 Azeroth addon/Guidelime_Pathfinder_Azeroth/Azeroth \
+     --walk build/wg5/Azeroth.hgt5 --links data/graph/links.json --mobs data/graph/Azeroth.mobs \
+     --roads data/graph/Azeroth.roads.npz          # and the same for Kalimdor (1) and Zephras (2991)
+   python3 tools/towns.py addon/Guidelime_Pathfinder/Nav/TownsData.lua     # the other side's towns (CMaNGOS)
+   python3 tools/transit.py <Shortest Path Forever's Data/Routes.lua> addon/Guidelime_Pathfinder/Nav/TransitData.lua
    ```
 
    `tools/build_tiles.sh` runs `navbuild` in a memory-capped systemd scope (16 GB); drop the `systemd-run`
    prefix if you have no user systemd. `tools/pois.py` reads the installed QuestieDB add-on and the CMaNGOS
    database: routes end on a graph node where a player can stand to talk to an NPC, on the level it stands on (a
-   pier's deck, not the sea beside it) and in front of its counter.
+   pier's deck, not the sea beside it) and in front of its counter. `tools/mobs.py` still reads the older
+   `<map>.hgt3` walk grid; until it is moved to the `.hgt5`, keep the `.mobs` files of an earlier build.
+   `Services.lua` and these tools come from Waywise (its quest database is not part of this repository).
 
 ## Checking the ground dots
 
